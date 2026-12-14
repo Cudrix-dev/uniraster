@@ -21,6 +21,8 @@ Source: [`src/uniraster/_csrc/splitspace_kernels.cu`](../src/uniraster/_csrc/spl
 
 `k_raster_tiles` is the G-buffer variant of the last kernel, used by `GBufferSplitSpaceSensor`. Light-field RGB sampling uses a shared CUDA RGBA8 texture with hardware bilinear filtering when the capsule layout is supported; depth remains manually filtered with the discontinuity gate, and unsupported layouts use the original global-memory RGB sampler.
 
+The Metal sources in [`splitspace_kernels.metal`](../src/uniraster/_csrc/splitspace_kernels.metal) provide the same `V >= 2T` fusion through `uniraster_project_shade_and_bin_triangles`, for both light-field and G-buffer rendering. The host dispatch in [`splitspace_metal.mm`](../src/uniraster/_csrc/splitspace_metal.mm) retains the separate projection and binning pipelines for shared-vertex meshes.
+
 ## UniSim batch renderer
 
 `uniraster.create_batch_renderer()` exposes the standalone sensor through UniSim's
