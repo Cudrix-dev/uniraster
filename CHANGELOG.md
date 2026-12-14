@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Performance:** fuse dynamic-mesh projection, shading, culling, and tile binning on CUDA and Metal for triangle-soup meshes (`V >= 2T`). The fused path writes projected vertices only for visible triangles and avoids a full projected-vertex read pass during binning; shared-vertex meshes retain the separate-kernel path. Rendering output is unchanged.
+
 ## 0.1.1 - 2026-12-12
 
 First release on the UniSim 2.10 batch-render contract, part of unilabsim/unisim#614.

@@ -96,26 +96,18 @@ kernel void uniraster_build_cameras(
     out_cams[i] = oc;
 }
 
-kernel void uniraster_project_and_shade_verts(
-    const device float* v_pos [[buffer(0)]],
-    const device float* v_nrm [[buffer(1)]],
-    const device float* v_col [[buffer(2)]],
-    const device int* v_link [[buffer(3)]],
-    const device float* poses [[buffer(4)]],
-    const device UniRasterCam* cams [[buffer(5)]],
-    device UniRasterProjVert* out_pv [[buffer(6)]],
-    constant int& N_cams [[buffer(7)]],
-    constant int& V [[buffer(8)]],
-    constant int& L [[buffer(9)]],
-    constant int& W [[buffer(10)]],
-    constant int& H [[buffer(11)]],
-    constant float& exp_scale [[buffer(12)]],
-    uint2 pos [[thread_position_in_grid]]) {
-    const int vid = (int)pos.x;
-    const int cam_i = (int)pos.y;
-    if (vid >= V || cam_i >= N_cams) return;
-
-    const UniRasterCam cam = cams[cam_i];
+static inline UniRasterProjVert project_and_shade_vertex(
+    const device float* v_pos,
+    const device float* v_nrm,
+    const device float* v_col,
+    const device int* v_link,
+    const device float* poses,
+    const thread UniRasterCam& cam,
+    int vid,
+    int L,
+    int W,
+    int H,
+    float exp_scale) {
     const int world_i = cam.world_idx;
     const int lid = v_link[vid];
     const device float* tf = poses + ((ulong)world_i * L + lid) * 7;
@@ -153,13 +145,11 @@ kernel void uniraster_project_and_shade_verts(
 
     if (rough < -1.5f) {
         pv.r = base_c.x; pv.g = base_c.y; pv.b = base_c.z; pv.pad = -2.0f;
-        out_pv[(ulong)cam_i * V + vid] = pv;
-        return;
+        return pv;
     }
     if (rough < 0.0f) {
         pv.r = saturate(base_c.x); pv.g = saturate(base_c.y); pv.b = saturate(base_c.z); pv.pad = 0.0f;
-        out_pv[(ulong)cam_i * V + vid] = pv;
-        return;
+        return pv;
     }
 
     const float3 l_sun = safe_normalize(float3(-0.48f, -0.36f, 0.80f));
@@ -183,7 +173,95 @@ kernel void uniraster_project_and_shade_verts(
     pv.g = aces_tonemap_srgb(lin_g, exp_scale);
     pv.b = aces_tonemap_srgb(lin_b, exp_scale);
     pv.pad = 0.0f;
-    out_pv[(ulong)cam_i * V + vid] = pv;
+    return pv;
+}
+
+kernel void uniraster_project_and_shade_verts(
+    const device float* v_pos [[buffer(0)]],
+    const device float* v_nrm [[buffer(1)]],
+    const device float* v_col [[buffer(2)]],
+    const device int* v_link [[buffer(3)]],
+    const device float* poses [[buffer(4)]],
+    const device UniRasterCam* cams [[buffer(5)]],
+    device UniRasterProjVert* out_pv [[buffer(6)]],
+    constant int& N_cams [[buffer(7)]],
+    constant int& V [[buffer(8)]],
+    constant int& L [[buffer(9)]],
+    constant int& W [[buffer(10)]],
+    constant int& H [[buffer(11)]],
+    constant float& exp_scale [[buffer(12)]],
+    uint2 pos [[thread_position_in_grid]]) {
+    const int vid = (int)pos.x;
+    const int cam_i = (int)pos.y;
+    if (vid >= V || cam_i >= N_cams) return;
+    const UniRasterCam cam = cams[cam_i];
+    out_pv[(ulong)cam_i * V + vid] = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, vid, L, W, H, exp_scale);
+}
+
+kernel void uniraster_project_shade_and_bin_triangles(
+    const device float* v_pos [[buffer(0)]],
+    const device float* v_nrm [[buffer(1)]],
+    const device float* v_col [[buffer(2)]],
+    const device int* v_link [[buffer(3)]],
+    const device int* tris [[buffer(4)]],
+    const device float* poses [[buffer(5)]],
+    const device UniRasterCam* cams [[buffer(6)]],
+    device UniRasterProjVert* out_pv [[buffer(7)]],
+    device atomic_int* tile_counts [[buffer(8)]],
+    device int* tile_lists [[buffer(9)]],
+    constant int& N_cams [[buffer(10)]],
+    constant int& V [[buffer(11)]],
+    constant int& T [[buffer(12)]],
+    constant int& L [[buffer(13)]],
+    constant int& W [[buffer(14)]],
+    constant int& H [[buffer(15)]],
+    constant float& exp_scale [[buffer(16)]],
+    constant int& tiles_x [[buffer(17)]],
+    constant int& tiles_y [[buffer(18)]],
+    uint2 pos [[thread_position_in_grid]]) {
+    const int tid = (int)pos.x;
+    const int cam_i = (int)pos.y;
+    if (tid >= T || cam_i >= N_cams) return;
+
+    const UniRasterCam cam = cams[cam_i];
+    const int i0 = tris[tid * 3];
+    const int i1 = tris[tid * 3 + 1];
+    const int i2 = tris[tid * 3 + 2];
+    const UniRasterProjVert v0 = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i0, L, W, H, exp_scale);
+    const UniRasterProjVert v1 = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i1, L, W, H, exp_scale);
+    const UniRasterProjVert v2 = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i2, L, W, H, exp_scale);
+
+    if (v0.z_cm <= 1.2f || v1.z_cm <= 1.2f || v2.z_cm <= 1.2f) return;
+    const float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+    if (fabs(area) < 1e-4f) return;
+    const float min_x = min(v0.sx, min(v1.sx, v2.sx));
+    const float max_x = max(v0.sx, max(v1.sx, v2.sx));
+    const float min_y = min(v0.sy, min(v1.sy, v2.sy));
+    const float max_y = max(v0.sy, max(v1.sy, v2.sy));
+    if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) return;
+
+    device UniRasterProjVert* pv = out_pv + (ulong)cam_i * V;
+    pv[i0] = v0;
+    pv[i1] = v1;
+    pv[i2] = v2;
+
+    const int tx0 = max(0, int(floor(min_x)) / TILE_SZ);
+    const int tx1 = min(tiles_x - 1, int(floor(max_x)) / TILE_SZ);
+    const int ty0 = max(0, int(floor(min_y)) / TILE_SZ);
+    const int ty1 = min(tiles_y - 1, int(floor(max_y)) / TILE_SZ);
+    const int num_tiles = tiles_x * tiles_y;
+    const ulong env_tile_base = (ulong)cam_i * num_tiles;
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            const ulong flat_tile = env_tile_base + ty * tiles_x + tx;
+            const int slot = atomic_fetch_add_explicit(&tile_counts[flat_tile], 1, memory_order_relaxed);
+            if (slot < MAX_TILE_TRIS) tile_lists[flat_tile * MAX_TILE_TRIS + slot] = tid;
+        }
+    }
 }
 
 kernel void uniraster_bin_triangles(

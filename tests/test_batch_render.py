@@ -9,7 +9,7 @@ import pytest
 import torch
 import unisim
 from unisim.perception.batch_render import CameraSpec, RenderSceneDescription
-from unisim.perception.descriptors import GeomType
+from unisim.perception.descriptors import GeomType, MeshDescription
 from unisim.utils.math import np_quat_apply, np_quat_mul
 
 import uniraster
@@ -42,6 +42,20 @@ def _box_scene() -> RenderSceneDescription:
     )
 
 
+def _mesh_scene(points: np.ndarray, indices: np.ndarray) -> RenderSceneDescription:
+    return RenderSceneDescription(
+        body_names=("mesh",),
+        geom_types=(GeomType.MESH,),
+        geom_sizes=np.zeros((1, 3)),
+        geom_local_pos=np.zeros((1, 3)),
+        geom_local_quat=np.array([[1.0, 0.0, 0.0, 0.0]]),
+        geom_body_ids=np.array([0], dtype=np.intp),
+        geom_colors=np.array([[0.4, 0.5, 0.6, 1.0]], dtype=np.float32),
+        meshes=(MeshDescription("grid", points, indices),),
+        geom_mesh_ids=np.array([0], dtype=np.intp),
+    )
+
+
 def test_public_entry_point_and_capabilities() -> None:
     renderer = uniraster.create_batch_renderer(num_envs=3, num_cameras=2, width=16, height=12)
     assert isinstance(renderer, SplitSpaceBatchRenderer)
@@ -67,6 +81,48 @@ def test_box_half_extents_and_multiple_geoms_share_one_body() -> None:
     np.testing.assert_allclose(positions[:8].min(axis=0), [-0.5, -0.25, -0.1])
     np.testing.assert_allclose(positions[:8].max(axis=0), [0.5, 0.25, 0.1])
     np.testing.assert_allclose(positions[8:].mean(axis=0), [1.0, 0.0, 0.0], atol=1e-8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_triangle_soup_render_matches_shared_vertex_mesh() -> None:
+    points = np.array([(x, y, 0.0) for y in (-1.0, 0.0, 1.0) for x in (-1.0, 0.0, 1.0)], dtype=np.float32)
+    triangles = np.array(
+        [
+            [0, 3, 4],
+            [0, 4, 1],
+            [1, 4, 5],
+            [1, 5, 2],
+            [3, 6, 7],
+            [3, 7, 4],
+            [4, 7, 8],
+            [4, 8, 5],
+        ],
+        dtype=np.int32,
+    )
+    flat_indices = triangles.reshape(-1)
+    scenes = (
+        _mesh_scene(points, flat_indices),
+        _mesh_scene(points[flat_indices], np.arange(flat_indices.size, dtype=np.int32)),
+    )
+    frames = []
+    for scene in scenes:
+        renderer = uniraster.create_batch_renderer(
+            num_envs=1, num_cameras=1, width=32, height=32, face_res=16
+        )
+        renderer.materialize(scene)
+        renderer.bind_pose_layout(scene.body_names)
+        renderer.bind_cameras((_camera(width=32, height=32),))
+        assert (renderer._sensor.V, renderer._sensor.T) in ((9, 8), (24, 8))
+        pos = torch.zeros((1, 1, 3), dtype=torch.float32, device="cuda")
+        quat = torch.zeros((1, 1, 4), dtype=torch.float32, device="cuda")
+        quat[..., 0] = 1.0
+        renderer.update_pose_tensor(unisim.PoseTensorView(scene.body_names, pos, quat))
+        frames.append(renderer.render_tensor().rgbd.clone())
+        pos[..., 0] = 1.5
+        frames.append(renderer.render_tensor().rgbd.clone())
+        renderer.close()
+    torch.testing.assert_close(frames[2], frames[0], atol=0.0, rtol=0.0)
+    torch.testing.assert_close(frames[3], frames[1], atol=0.0, rtol=0.0)
 
 
 @pytest.mark.parametrize(

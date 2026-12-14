@@ -118,6 +118,65 @@ class TestMetalSplitSpace(unittest.TestCase):
         self.assertEqual(tuple(rgb.shape), (2, 32, 32, 3))
         sensor.close()
 
+    def test_triangle_soup_render_matches_shared_vertex_mesh(self) -> None:
+        points = np.array([(0.0, x, y) for y in (-1.0, 0.0, 1.0) for x in (-1.0, 0.0, 1.0)], dtype=np.float32)
+        triangles = np.array(
+            [
+                [0, 3, 4],
+                [0, 4, 1],
+                [1, 4, 5],
+                [1, 5, 2],
+                [3, 6, 7],
+                [3, 7, 4],
+                [4, 7, 8],
+                [4, 8, 5],
+            ],
+            dtype=np.int32,
+        )
+        flat_indices = triangles.reshape(-1)
+        mesh_forms = (
+            (points, flat_indices, (9, 8)),
+            (points[flat_indices], np.arange(flat_indices.size, dtype=np.int32), (24, 8)),
+        )
+        gbuffer_frames = []
+        lightfield_frames = []
+        for vertices, indices, mesh_shape in mesh_forms:
+            reg = DynamicMeshRegistry()
+            reg.add_link_mesh(
+                vertices,
+                indices,
+                vertex_normals_m=np.tile(np.array([1.0, 0.0, 0.0], dtype=np.float32), (len(vertices), 1)),
+                vertex_roughness=np.full(len(vertices), -1.0, dtype=np.float32),
+            )
+            bg_rgb = np.full((1, 32, 32, 3), 64, dtype=np.uint8)
+            bg_depth = np.full((1, 32, 32), 500.0, dtype=np.float32)
+            sensor = uniraster.GBufferSplitSpaceSensor(reg, bg_rgb, bg_depth, max_envs=1, device="metal")
+            self.assertEqual((sensor.V, sensor.T), mesh_shape)
+            cams = np.zeros((1, 6), dtype=np.float32)
+            poses = np.array([[[200.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]], dtype=np.float32)
+            gbuffer_frames.append(sensor.render(poses, cams).clone())
+            poses[0, 0, 1] = 150.0
+            gbuffer_frames.append(sensor.render(poses, cams).clone())
+            sensor.close()
+
+            lightfield = uniraster.SplitSpaceSensor(
+                SplitSpaceCameraCfg(self.capsule_path, width=32, height=32, offset_pos=(0, 0, 0)),
+                num_envs=1,
+                device="metal",
+                dynamic_meshes=reg,
+            )
+            poses[0, 0, 1] = 0.0
+            lightfield_frames.append(lightfield.render_raw_metal(cams, poses).clone())
+            poses[0, 0, 1] = 150.0
+            lightfield_frames.append(lightfield.render_raw_metal(cams, poses).clone())
+            lightfield.close()
+
+        self.assertAlmostEqual(float(gbuffer_frames[0][0, 16, 16, 3]), 2.0, delta=0.02)
+        self.assertAlmostEqual(float(lightfield_frames[0][0, 16, 16, 3]), 2.0, delta=0.02)
+        for frames in (gbuffer_frames, lightfield_frames):
+            torch.testing.assert_close(frames[2], frames[0], atol=0.0, rtol=0.0)
+            torch.testing.assert_close(frames[3], frames[1], atol=0.0, rtol=0.0)
+
     def test_mujoco_cpu_batch_and_physics_step(self) -> None:
         import mujoco
 

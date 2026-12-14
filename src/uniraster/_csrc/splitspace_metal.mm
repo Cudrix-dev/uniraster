@@ -22,6 +22,7 @@ static constexpr uint kTileSize = 16;
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _buildCameras;
     id<MTLComputePipelineState> _projectVertices;
+    id<MTLComputePipelineState> _projectShadeAndBinTriangles;
     id<MTLComputePipelineState> _binTriangles;
     id<MTLComputePipelineState> _rasterGBuffer;
     id<MTLComputePipelineState> _rasterLightfield;
@@ -150,6 +151,7 @@ static constexpr uint kTileSize = 16;
         PipelineDesc descs[] = {
             {@"uniraster_build_cameras", &_buildCameras},
             {@"uniraster_project_and_shade_verts", &_projectVertices},
+            {@"uniraster_project_shade_and_bin_triangles", &_projectShadeAndBinTriangles},
             {@"uniraster_bin_triangles", &_binTriangles},
             {@"uniraster_raster_gbuffer_tiles", &_rasterGBuffer},
             {@"uniraster_raster_lightfield_tiles", &_rasterLightfield},
@@ -237,37 +239,61 @@ static constexpr uint kTileSize = 16;
     [encoder dispatchThreads:MTLSizeMake(N_cams, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
     if (V > 0 && T > 0) {
-        [encoder setComputePipelineState:_projectVertices];
-        [self setBuffer:vPos at:0 encoder:encoder];
-        [self setBuffer:vNrm at:1 encoder:encoder];
-        [self setBuffer:vCol at:2 encoder:encoder];
-        [self setBuffer:vLink at:3 encoder:encoder];
-        [self setBuffer:poses at:4 encoder:encoder];
-        [self setBuffer:cams at:5 encoder:encoder];
-        [self setBuffer:projVerts at:6 encoder:encoder];
-        [encoder setBytes:&N_cams length:sizeof(N_cams) atIndex:7];
-        [encoder setBytes:&V length:sizeof(V) atIndex:8];
-        [encoder setBytes:&L length:sizeof(L) atIndex:9];
-        [encoder setBytes:&W length:sizeof(W) atIndex:10];
-        [encoder setBytes:&H length:sizeof(H) atIndex:11];
-        [encoder setBytes:&exp_scale length:sizeof(exp_scale) atIndex:12];
-        [encoder dispatchThreads:MTLSizeMake(V, N_cams, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
         const int tiles_x = (W + kTileSize - 1) / kTileSize;
         const int tiles_y = (H + kTileSize - 1) / kTileSize;
-        [encoder setComputePipelineState:_binTriangles];
-        [self setBuffer:tris at:0 encoder:encoder];
-        [self setBuffer:projVerts at:1 encoder:encoder];
-        [self setBuffer:tileCounts at:2 encoder:encoder];
-        [self setBuffer:tileLists at:3 encoder:encoder];
-        [encoder setBytes:&N_cams length:sizeof(N_cams) atIndex:4];
-        [encoder setBytes:&V length:sizeof(V) atIndex:5];
-        [encoder setBytes:&T length:sizeof(T) atIndex:6];
-        [encoder setBytes:&W length:sizeof(W) atIndex:7];
-        [encoder setBytes:&H length:sizeof(H) atIndex:8];
-        [encoder setBytes:&tiles_x length:sizeof(tiles_x) atIndex:9];
-        [encoder setBytes:&tiles_y length:sizeof(tiles_y) atIndex:10];
-        [encoder dispatchThreads:MTLSizeMake(T, N_cams, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (V >= 2 * T) {
+            [encoder setComputePipelineState:_projectShadeAndBinTriangles];
+            [self setBuffer:vPos at:0 encoder:encoder];
+            [self setBuffer:vNrm at:1 encoder:encoder];
+            [self setBuffer:vCol at:2 encoder:encoder];
+            [self setBuffer:vLink at:3 encoder:encoder];
+            [self setBuffer:tris at:4 encoder:encoder];
+            [self setBuffer:poses at:5 encoder:encoder];
+            [self setBuffer:cams at:6 encoder:encoder];
+            [self setBuffer:projVerts at:7 encoder:encoder];
+            [self setBuffer:tileCounts at:8 encoder:encoder];
+            [self setBuffer:tileLists at:9 encoder:encoder];
+            [encoder setBytes:&N_cams length:sizeof(N_cams) atIndex:10];
+            [encoder setBytes:&V length:sizeof(V) atIndex:11];
+            [encoder setBytes:&T length:sizeof(T) atIndex:12];
+            [encoder setBytes:&L length:sizeof(L) atIndex:13];
+            [encoder setBytes:&W length:sizeof(W) atIndex:14];
+            [encoder setBytes:&H length:sizeof(H) atIndex:15];
+            [encoder setBytes:&exp_scale length:sizeof(exp_scale) atIndex:16];
+            [encoder setBytes:&tiles_x length:sizeof(tiles_x) atIndex:17];
+            [encoder setBytes:&tiles_y length:sizeof(tiles_y) atIndex:18];
+            [encoder dispatchThreads:MTLSizeMake(T, N_cams, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [encoder setComputePipelineState:_projectVertices];
+            [self setBuffer:vPos at:0 encoder:encoder];
+            [self setBuffer:vNrm at:1 encoder:encoder];
+            [self setBuffer:vCol at:2 encoder:encoder];
+            [self setBuffer:vLink at:3 encoder:encoder];
+            [self setBuffer:poses at:4 encoder:encoder];
+            [self setBuffer:cams at:5 encoder:encoder];
+            [self setBuffer:projVerts at:6 encoder:encoder];
+            [encoder setBytes:&N_cams length:sizeof(N_cams) atIndex:7];
+            [encoder setBytes:&V length:sizeof(V) atIndex:8];
+            [encoder setBytes:&L length:sizeof(L) atIndex:9];
+            [encoder setBytes:&W length:sizeof(W) atIndex:10];
+            [encoder setBytes:&H length:sizeof(H) atIndex:11];
+            [encoder setBytes:&exp_scale length:sizeof(exp_scale) atIndex:12];
+            [encoder dispatchThreads:MTLSizeMake(V, N_cams, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [encoder setComputePipelineState:_binTriangles];
+            [self setBuffer:tris at:0 encoder:encoder];
+            [self setBuffer:projVerts at:1 encoder:encoder];
+            [self setBuffer:tileCounts at:2 encoder:encoder];
+            [self setBuffer:tileLists at:3 encoder:encoder];
+            [encoder setBytes:&N_cams length:sizeof(N_cams) atIndex:4];
+            [encoder setBytes:&V length:sizeof(V) atIndex:5];
+            [encoder setBytes:&T length:sizeof(T) atIndex:6];
+            [encoder setBytes:&W length:sizeof(W) atIndex:7];
+            [encoder setBytes:&H length:sizeof(H) atIndex:8];
+            [encoder setBytes:&tiles_x length:sizeof(tiles_x) atIndex:9];
+            [encoder setBytes:&tiles_y length:sizeof(tiles_y) atIndex:10];
+            [encoder dispatchThreads:MTLSizeMake(T, N_cams, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
     }
 }
 

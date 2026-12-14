@@ -10,6 +10,7 @@
 //   4. k_raster_lightfield_tiles  : Per-group Top-3 LOS probe selection + up-to-5-step fixed-point
 //                                   spherical depth intersection + exact stationary-point early exit;
 //                                   static/dynamic specializations with 1/z dynamic Z-buffer
+//   k_project_shade_and_bin_triangles replaces stages 2+3 for triangle-soup meshes.
 //   (plus k_raster_tiles for live G-Buffer SplitSpace background composition)
 //
 // Runs natively on non-RTX datacenter GPUs (A100/A800 sm_80, H100/H800/H20 sm_90, L40S sm_89)
@@ -113,26 +114,19 @@ __global__ void k_build_cameras(
     out_cams[i] = oc;
 }
 
-__global__ void k_project_and_shade_verts(
-    const float* __restrict__ v_pos,           // [V, 3] link-local cm
-    const float* __restrict__ v_nrm,           // [V, 3] link-local unit normal
-    const float* __restrict__ v_col,           // [V, 4] linear r, g, b, roughness
-    const int* __restrict__ v_link,            // [V] link index 0..L-1
-    const float* __restrict__ poses,           // [N_worlds, L, 7] world cm + qx,qy,qz,qw
-    const UniRasterCam* __restrict__ cams,     // [N_cams]
-    UniRasterProjVert* __restrict__ out_pv,    // [N_cams, V]
-    int N_cams,
-    int V,
+__device__ __forceinline__ UniRasterProjVert project_and_shade_vertex(
+    const float* __restrict__ v_pos,
+    const float* __restrict__ v_nrm,
+    const float* __restrict__ v_col,
+    const int* __restrict__ v_link,
+    const float* __restrict__ poses,
+    const UniRasterCam& cam,
+    int vid,
     int L,
     int W,
     int H,
     float exp_scale
 ) {
-    int vid = blockIdx.x * blockDim.x + threadIdx.x;
-    int cam_i = blockIdx.y;
-    if (vid >= V || cam_i >= N_cams) return;
-
-    const UniRasterCam cam = cams[cam_i];
     int world_i = cam.world_idx;
     int lid = v_link[vid];
     const float* tf = poses + (size_t(world_i) * L + lid) * 7;
@@ -181,8 +175,7 @@ __global__ void k_project_and_shade_verts(
         pv.g = base_c.y;
         pv.b = base_c.z;
         pv.pad = -2.0f;
-        out_pv[size_t(cam_i) * V + vid] = pv;
-        return;
+        return pv;
     }
     if (rough < 0.0f) {
         // Pre-baked unlit sRGB vertex color path
@@ -190,8 +183,7 @@ __global__ void k_project_and_shade_verts(
         pv.g = fminf(fmaxf(base_c.y, 0.0f), 1.0f);
         pv.b = fminf(fmaxf(base_c.z, 0.0f), 1.0f);
         pv.pad = 0.0f;
-        out_pv[size_t(cam_i) * V + vid] = pv;
-        return;
+        return pv;
     }
 
     float3 l_sun = f3_norm(make_float3(-0.48f, -0.36f, 0.80f));
@@ -221,8 +213,106 @@ __global__ void k_project_and_shade_verts(
     pv.g = aces_tonemap_srgb(lin_g, exp_scale);
     pv.b = aces_tonemap_srgb(lin_b, exp_scale);
     pv.pad = 0.0f;
+    return pv;
+}
 
-    out_pv[size_t(cam_i) * V + vid] = pv;
+__global__ void k_project_and_shade_verts(
+    const float* __restrict__ v_pos,           // [V, 3] link-local cm
+    const float* __restrict__ v_nrm,           // [V, 3] link-local unit normal
+    const float* __restrict__ v_col,           // [V, 4] linear r, g, b, roughness
+    const int* __restrict__ v_link,            // [V] link index 0..L-1
+    const float* __restrict__ poses,           // [N_worlds, L, 7] world cm + qx,qy,qz,qw
+    const UniRasterCam* __restrict__ cams,     // [N_cams]
+    UniRasterProjVert* __restrict__ out_pv,    // [N_cams, V]
+    int N_cams,
+    int V,
+    int L,
+    int W,
+    int H,
+    float exp_scale
+) {
+    int vid = blockIdx.x * blockDim.x + threadIdx.x;
+    int cam_i = blockIdx.y;
+    if (vid >= V || cam_i >= N_cams) return;
+    const UniRasterCam cam = cams[cam_i];
+    out_pv[size_t(cam_i) * V + vid] = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, vid, L, W, H, exp_scale
+    );
+}
+
+__global__ void k_project_shade_and_bin_triangles(
+    const float* __restrict__ v_pos,
+    const float* __restrict__ v_nrm,
+    const float* __restrict__ v_col,
+    const int* __restrict__ v_link,
+    const int* __restrict__ tris,
+    const float* __restrict__ poses,
+    const UniRasterCam* __restrict__ cams,
+    UniRasterProjVert* __restrict__ out_pv,
+    int* __restrict__ tile_counts,
+    int* __restrict__ tile_lists,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    float exp_scale,
+    int tiles_x,
+    int tiles_y
+) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int cam_i = blockIdx.y;
+    if (tid >= T || cam_i >= N_cams) return;
+
+    const UniRasterCam cam = cams[cam_i];
+    int i0 = tris[tid * 3 + 0];
+    int i1 = tris[tid * 3 + 1];
+    int i2 = tris[tid * 3 + 2];
+    UniRasterProjVert v0 = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i0, L, W, H, exp_scale
+    );
+    UniRasterProjVert v1 = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i1, L, W, H, exp_scale
+    );
+    UniRasterProjVert v2 = project_and_shade_vertex(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i2, L, W, H, exp_scale
+    );
+
+    if (v0.z_cm <= 1.2f || v1.z_cm <= 1.2f || v2.z_cm <= 1.2f) return;
+
+    float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+    if (fabsf(area) < 1e-4f) return;
+
+    float min_x = fminf(v0.sx, fminf(v1.sx, v2.sx));
+    float max_x = fmaxf(v0.sx, fmaxf(v1.sx, v2.sx));
+    float min_y = fminf(v0.sy, fminf(v1.sy, v2.sy));
+    float max_y = fmaxf(v0.sy, fmaxf(v1.sy, v2.sy));
+
+    if (max_x < 0.0f || min_x >= float(W) || max_y < 0.0f || min_y >= float(H)) return;
+
+    UniRasterProjVert* pv = out_pv + size_t(cam_i) * V;
+    pv[i0] = v0;
+    pv[i1] = v1;
+    pv[i2] = v2;
+
+    int tx0 = max(0, int(floorf(min_x)) / UNIRASTER_TILE_SZ);
+    int tx1 = min(tiles_x - 1, int(floorf(max_x)) / UNIRASTER_TILE_SZ);
+    int ty0 = max(0, int(floorf(min_y)) / UNIRASTER_TILE_SZ);
+    int ty1 = min(tiles_y - 1, int(floorf(max_y)) / UNIRASTER_TILE_SZ);
+
+    int num_tiles = tiles_x * tiles_y;
+    size_t env_tile_base = size_t(cam_i) * num_tiles;
+
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            size_t flat_tile = env_tile_base + ty * tiles_x + tx;
+            int slot = atomicAdd(&tile_counts[flat_tile], 1);
+            if (slot < UNIRASTER_MAX_TILE_TRIS) {
+                tile_lists[flat_tile * UNIRASTER_MAX_TILE_TRIS + slot] = tid;
+            }
+        }
+    }
 }
 
 __global__ void k_bin_triangles(
@@ -1065,17 +1155,24 @@ UNIRASTER_API int uniraster_cuda_render_gbuffer_batch(
     if (V > 0 && T > 0) {
         dim3 blk_v(128, 1, 1);
         dim3 grd_v((V + 127) / 128, N_cams, 1);
-        k_project_and_shade_verts<<<grd_v, blk_v, 0, stream>>>(
-            v_pos, v_nrm, v_col, v_link, poses, cam_scratch, pv_scratch,
-            N_cams, V, L, W, H, exp_scale
-        );
-
         dim3 blk_t(128, 1, 1);
         dim3 grd_t((T + 127) / 128, N_cams, 1);
-        k_bin_triangles<<<grd_t, blk_t, 0, stream>>>(
-            tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
-            N_cams, V, T, W, H, tiles_x, tiles_y
-        );
+        if (V >= 2 * T) {
+            k_project_shade_and_bin_triangles<<<grd_t, blk_t, 0, stream>>>(
+                v_pos, v_nrm, v_col, v_link, tris, poses, cam_scratch, pv_scratch,
+                tile_counts_scratch, tile_lists_scratch, N_cams, V, T, L, W, H,
+                exp_scale, tiles_x, tiles_y
+            );
+        } else {
+            k_project_and_shade_verts<<<grd_v, blk_v, 0, stream>>>(
+                v_pos, v_nrm, v_col, v_link, poses, cam_scratch, pv_scratch,
+                N_cams, V, L, W, H, exp_scale
+            );
+            k_bin_triangles<<<grd_t, blk_t, 0, stream>>>(
+                tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
+                N_cams, V, T, W, H, tiles_x, tiles_y
+            );
+        }
     }
 
     dim3 blk_r(UNIRASTER_TILE_SZ, UNIRASTER_TILE_SZ, 1);
@@ -1141,17 +1238,24 @@ UNIRASTER_API int uniraster_cuda_render_lightfield_batch(
     if (has_dynamic) {
         dim3 blk_v(128, 1, 1);
         dim3 grd_v((V + 127) / 128, N_cams, 1);
-        k_project_and_shade_verts<<<grd_v, blk_v, 0, stream>>>(
-            v_pos, v_nrm, v_col, v_link, poses, cam_scratch, pv_scratch,
-            N_cams, V, L, W, H, exp_scale
-        );
-
         dim3 blk_t(128, 1, 1);
         dim3 grd_t((T + 127) / 128, N_cams, 1);
-        k_bin_triangles<<<grd_t, blk_t, 0, stream>>>(
-            tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
-            N_cams, V, T, W, H, tiles_x, tiles_y
-        );
+        if (V >= 2 * T) {
+            k_project_shade_and_bin_triangles<<<grd_t, blk_t, 0, stream>>>(
+                v_pos, v_nrm, v_col, v_link, tris, poses, cam_scratch, pv_scratch,
+                tile_counts_scratch, tile_lists_scratch, N_cams, V, T, L, W, H,
+                exp_scale, tiles_x, tiles_y
+            );
+        } else {
+            k_project_and_shade_verts<<<grd_v, blk_v, 0, stream>>>(
+                v_pos, v_nrm, v_col, v_link, poses, cam_scratch, pv_scratch,
+                N_cams, V, L, W, H, exp_scale
+            );
+            k_bin_triangles<<<grd_t, blk_t, 0, stream>>>(
+                tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
+                N_cams, V, T, W, H, tiles_x, tiles_y
+            );
+        }
     }
 
     const int target_blocks = 2048;
