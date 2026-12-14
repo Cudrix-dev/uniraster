@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 - 2026-12-14
+
+- **Visual domain randomization:** port SpatialRT's Visual DR architecture to both native CUDA and Metal backends. Randomize camera mounting and intrinsics, dynamic-link materials, key lighting, and procedural tabletops per episode; apply photometric and RGB-D sensor degradation with per-frame noise, dropout, and quantization.
+- **Rendering compatibility:** preserve clean RGB-D alongside randomized observations, support deterministic full or partial resets, and retain bit-exact output through the original native paths when DR is disabled. Add reproducible Metal/CUDA render matrices and native regression coverage.
+
 ## 0.2.0 - 2026-12-14
 
 - **Performance:** fuse dynamic-mesh projection, shading, culling, and tile binning on CUDA and Metal for triangle-soup meshes (`V >= 2T`). The fused path writes projected vertices only for visible triangles and avoids a full projected-vertex read pass during binning; shared-vertex meshes retain the separate-kernel path. Rendering output is unchanged.
