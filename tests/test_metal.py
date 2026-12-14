@@ -51,7 +51,8 @@ class TestMetalSplitSpace(unittest.TestCase):
         self.assertIsInstance(sensor, uniraster.MetalSplitSpaceSensor)
         self.assertEqual(sensor.device, "metal")
         base_pos = torch.zeros((1, 3), dtype=torch.float32)
-        base_quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+        # OpenGL cameras look along local -Z; rotate -90 degrees about Y to look along world +X.
+        base_quat = torch.tensor([[math.sqrt(0.5), 0.0, -math.sqrt(0.5), 0.0]])
         links = torch.tensor([[[2.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]]])
         frame = sensor.render_from_isaac_states(base_pos, base_quat, dynamic_link_states_w=links)
         self.assertEqual(frame.device.type, "cpu")
@@ -146,6 +147,7 @@ class TestMetalSplitSpace(unittest.TestCase):
             width=32,
             height=32,
             offset_pos=(0.0, 0.0, 0.0),
+            offset_quat_wxyz=(math.sqrt(0.5), 0.0, -math.sqrt(0.5), 0.0),
             device="auto",
         )
         self.assertEqual(bridge.backend, "metal")
