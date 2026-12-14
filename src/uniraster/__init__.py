@@ -12,6 +12,12 @@ from typing import TYPE_CHECKING, Any
 
 from ._version import __version__
 
+#: The UniSim perception contract version this package is built against.
+#: UniSim's plugin factory reads it before it constructs a renderer, refuses
+#: a plugin built against another version, and only warns about a package that
+#: declares none until UniSim 3.0.
+UNISIM_PERCEPTION_CONTRACT_VERSION = 1
+
 if TYPE_CHECKING:
     from .baker.mesh_baker import (
         bake_capsule_from_mesh_gpu,
@@ -59,7 +65,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_demo_arena_capsule": (".baker.mesh_baker", "build_demo_arena_capsule"),
 }
 
-__all__: list[str] = ["__version__", *_LAZY_EXPORTS.keys()]
+__all__: list[str] = ["UNISIM_PERCEPTION_CONTRACT_VERSION", "__version__", *_LAZY_EXPORTS.keys()]
 
 
 def __getattr__(name: str) -> Any:

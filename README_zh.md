@@ -33,33 +33,42 @@ uniraster smoke-test --num-envs 1024   # macOS 可加 --device metal
 
 ## 🚀 快速上手
 
+用 `PerceptionStack`（感知契约的参考消费者）把渲染器绑定到 UniSim backend 的 body-pose plane。
+下面这几行代码同样适用于 MuJoCo、MJWarp 以及任何声明了 render 投影的 backend。
+
 ```python
 import uniraster
-from unisim import PoseTensorView
+import unisim
+from unisim.perception import PerceptionStack
 
-# 冷路径：从 backend 投影标准视觉场景及其相机。
-scene = backend.get_render_scene_description()
-cameras = backend.get_render_cameras(("front",), width=128, height=128)
-renderer = uniraster.create_batch_renderer(
-    num_envs=64,
-    num_cameras=1,
-    width=128,
-    height=128,
-    device="cuda:0",
+backend = unisim.create_backend("mjwarp", scene, num_envs=64, body_state_required=True)
+unisim.require_perception_support(  # 缺少能力时 fail closed，并指明缺的是什么
+    backend.get_perception_capabilities(), "body_pose", "render_scene"
 )
 
-renderer.materialize(scene)
-renderer.bind_pose_layout(scene.body_names)
-renderer.bind_cameras(cameras)  # 烘焙共享 Scene Capsule
+# 冷路径：stack 投影视觉场景，通过工厂构建渲染器，并把渲染器绑定到 backend 的 body-pose plane。
+stack = PerceptionStack(
+    backend,
+    renderer=lambda scene: unisim.create_batch_renderer(
+        "uniraster", num_envs=64, num_cameras=1, width=128, height=128, device="cuda:0"
+    ),
+    device="cuda:0",
+)
+(camera,) = backend.get_render_cameras(("front",), width=128, height=128)
+stack.renderer.bind_cameras((camera,))  # 烘焙共享 Scene Capsule
 
-# 热路径：绑定仿真得到的刚体位姿，并在调用方的 stream 上渲染。
-poses = backend.get_tracked_body_views(scene.body_names)
-renderer.update_pose_tensor(PoseTensorView(scene.body_names, poses.pos_w, poses.quat_w))
-result = renderer.render_tensor()
+# 热路径：一次 pose-plane 读取供给所有已绑定的插件，在调用方的 stream 上执行。
+stack.publish()
+result = stack.renderer.render_tensor()
 rgbd = result.rgbd  # [64, 1, 128, 128, 4]：RGB 位于 [0, 1]，第 4 通道为 z-depth（米）
 ```
 
-相同行数的下一次调用会复用 `result.rgbd`，需要跨调用保留画面时请自行复制。上文的 `poses` 是以 `body_state_required=True` 创建的 MJWarp backend 返回的 tracked-body 视图，完整示例见 [`scripts/examples/unisim_mjwarp_render_smoke.py`](scripts/examples/unisim_mjwarp_render_smoke.py)。UniSim 将插件标记为 `available` 后，`unisim.create_batch_renderer("uniraster", ...)` 会分发到同一个渲染器。
+相同行数的下一次调用会复用 `result.rgbd`，需要跨调用保留画面时请自行复制。完整示例见
+[`scripts/examples/unisim_mjwarp_render_smoke.py`](scripts/examples/unisim_mjwarp_render_smoke.py)。
+`unisim.create_batch_renderer("uniraster", ...)` 会分发到同一个渲染器；`uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION`
+是本包构建时所依据的 UniSim 感知契约版本。自带位姿的调用方仍可使用更底层的生命周期
+`materialize` → `bind_pose_layout` → `update_pose_tensor` → `render_tensor`；固定相机属于其环境坐标系，
+并跟随 `env_origins`。本次 co-design 对本仓库的影响评估见 [docs/perception-codesign.md](docs/perception-codesign.md)。
 
 ## 🛠️ 开发
 

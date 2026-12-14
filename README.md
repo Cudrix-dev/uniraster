@@ -33,33 +33,39 @@ uniraster smoke-test --num-envs 1024   # add --device metal on macOS
 
 ## 🚀 Quick start
 
+Bind the renderer to a UniSim backend's body-pose plane with `PerceptionStack`,
+the reference consumer of the perception contracts. The same lines serve
+MuJoCo, MJWarp, and any other backend that declares a render projection.
+
 ```python
 import uniraster
-from unisim import PoseTensorView
+import unisim
+from unisim.perception import PerceptionStack
 
-# Cold path: project the canonical visual scene and its cameras from the backend.
-scene = backend.get_render_scene_description()
-cameras = backend.get_render_cameras(("front",), width=128, height=128)
-renderer = uniraster.create_batch_renderer(
-    num_envs=64,
-    num_cameras=1,
-    width=128,
-    height=128,
-    device="cuda:0",
+backend = unisim.create_backend("mjwarp", scene, num_envs=64, body_state_required=True)
+unisim.require_perception_support(  # fails closed, naming what the backend lacks
+    backend.get_perception_capabilities(), "body_pose", "render_scene"
 )
 
-renderer.materialize(scene)
-renderer.bind_pose_layout(scene.body_names)
-renderer.bind_cameras(cameras)  # bakes the shared Scene Capsule
+# Cold path: the stack projects the visual scene, builds the renderer through
+# its factory, and binds the renderer to the backend's body-pose plane.
+stack = PerceptionStack(
+    backend,
+    renderer=lambda scene: unisim.create_batch_renderer(
+        "uniraster", num_envs=64, num_cameras=1, width=128, height=128, device="cuda:0"
+    ),
+    device="cuda:0",
+)
+(camera,) = backend.get_render_cameras(("front",), width=128, height=128)
+stack.renderer.bind_cameras((camera,))  # bakes the shared Scene Capsule
 
-# Hot path: bind the simulated body poses and render on the caller's stream.
-poses = backend.get_tracked_body_views(scene.body_names)
-renderer.update_pose_tensor(PoseTensorView(scene.body_names, poses.pos_w, poses.quat_w))
-result = renderer.render_tensor()
+# Hot path: one read of the pose plane feeds every bound plugin, on the caller's stream.
+stack.publish()
+result = stack.renderer.render_tensor()
 rgbd = result.rgbd  # [64, 1, 128, 128, 4]: RGB in [0, 1], channel 3 is z-depth (m)
 ```
 
-`result.rgbd` is reused on the next call with the same row count; copy it to keep frames across calls. `poses` above are the tracked-body views of an MJWarp backend created with `body_state_required=True`; [`scripts/examples/unisim_mjwarp_render_smoke.py`](scripts/examples/unisim_mjwarp_render_smoke.py) is a complete example. `unisim.create_batch_renderer("uniraster", ...)` dispatches to the same renderer once UniSim marks the plugin `available`.
+`result.rgbd` is reused on the next call with the same row count; copy it to keep frames across calls. [`scripts/examples/unisim_mjwarp_render_smoke.py`](scripts/examples/unisim_mjwarp_render_smoke.py) is a complete example. `unisim.create_batch_renderer("uniraster", ...)` dispatches to the same renderer, and `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION` is the UniSim perception contract version this package is built against. A caller that brings its own poses keeps the lower-level lifecycle `materialize` → `bind_pose_layout` → `update_pose_tensor` → `render_tensor`; a fixed camera belongs to its environment frame and follows `env_origins`. The impact assessment of the co-design on this repository is in [docs/perception-codesign.md](docs/perception-codesign.md).
 
 ## 🛠️ Development
 

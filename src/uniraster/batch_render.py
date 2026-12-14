@@ -346,7 +346,7 @@ class SplitSpaceBatchRenderer(BatchRenderer):
         quat = self._tensor_quat if self._tensor_quat is not None else self._pose_quat
         origins = self._zero_origins if env_origins is None else env_origins
         origins_per_camera = origins.repeat_interleave(self._num_cameras, dim=0)
-        camera_pos, camera_quat = self._camera_poses(cameras, pos, quat)
+        camera_pos, camera_quat = self._camera_poses(cameras, pos, quat, origins)
         cam_deg = self._sensor.convert_rh_cam_to_cuda_deg(camera_pos, camera_quat, origins_per_camera)
         packed_poses = None
         if self._sensor._has_user_dyn:
@@ -374,7 +374,15 @@ class SplitSpaceBatchRenderer(BatchRenderer):
         cameras: tuple[_BoundCamera, ...],
         body_pos: Any,
         body_quat: Any,
+        origins: Any,
     ) -> tuple[Any, Any]:
+        """World pose of every camera of every environment, flattened camera-major.
+
+        ``origins`` is the per-environment frame origin, ``(num_envs, 3)``. The
+        scene is expressed relative to it, so a camera belongs to the frame it
+        is fixed in: a mounted camera rides its body, and a fixed camera keeps
+        its offset from the environment origin wherever that origin is.
+        """
         import torch
 
         from .sensors.transforms import quat_mul_wxyz, quat_rotate_wxyz
@@ -385,7 +393,7 @@ class SplitSpaceBatchRenderer(BatchRenderer):
             offset_pos = self._camera_offset_pos[camera_index]
             offset_quat = self._camera_offset_quat[camera_index]
             if camera.body_id < 0:
-                position = offset_pos.expand(self._num_envs, 3)
+                position = origins + offset_pos.expand(self._num_envs, 3)
                 quaternion = offset_quat.expand(self._num_envs, 4)
             else:
                 mount_pos = body_pos[:, camera.body_id]

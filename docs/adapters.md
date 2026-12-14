@@ -4,9 +4,70 @@ UniRaster decouples **contact dynamics** (computed by your preferred physics sol
 
 ---
 
-## 1. MuJoCo / MJX Demo (`scripts/examples/mujoco_demo.py`)
+## 1. UniSim backends: the public contract path
 
-The `uniraster` package is simulator-agnostic: it takes camera and link poses as tensors (see section 2). [`scripts/examples/mujoco_demo.py`](../scripts/examples/mujoco_demo.py) is a demo-only bridge and is not exported by the package. MuJoCo and MJX deliver fast multi-joint contact dynamics, but visual RL in MuJoCo is traditionally bottlenecked by single-threaded OpenGL/EGL/OSMesa context switching or MJX's simplified ray-caster. `attach_uniraster_to_mujoco` extracts all dynamic body geometries directly from `mjModel` and renders batched `(N, H, W, 4)` photorealistic RGB-D directly from `mjData.xpos / mjData.xquat` (or MJX GPU arrays) with **zero EGL/OpenGL contexts**. Run examples from the repository root as `scripts.examples` modules:
+When the simulator runs as a UniSim backend, do not extract geometry or poses
+yourself. UniSim owns the conversion from physics-engine state to the
+perception contracts, and `PerceptionStack`, the reference consumer of the
+perception co-design, binds the renderer to the backend's body-pose plane with
+no engine branch. The same lines serve MuJoCo, MJWarp, and every backend that
+declares a render projection:
+
+```python
+import unisim
+from unisim.perception import PerceptionStack
+
+backend = unisim.create_backend("mjwarp", scene, num_envs=256, body_state_required=True)
+unisim.require_perception_support(  # negotiate before constructing anything
+    backend.get_perception_capabilities(), "body_pose", "render_scene"
+)
+stack = PerceptionStack(
+    backend,
+    renderer=lambda scene: unisim.create_batch_renderer(
+        "uniraster", num_envs=256, num_cameras=1, width=128, height=128, device="cuda:0"
+    ),
+    device="cuda:0",
+)
+(hand,) = backend.get_render_cameras(("hand",), width=128, height=128)
+stack.renderer.bind_cameras((hand,))  # bakes the shared Scene Capsule
+
+for ctrl in policy:
+    backend.step_tensor(ctrl)
+    stack.publish()  # one read of the pose plane feeds every bound plugin
+    rgbd = stack.renderer.render_tensor().rgbd
+stack.close()
+```
+
+The body-pose plane is `PoseTransfer.ALIASED` on MJWarp, where `publish()`
+reads the backend's device-resident tensors without a transfer, and
+`PoseTransfer.PACKED_PACKET` on MuJoCo, where it is one packed host-bridge
+read; `stack.poses.transfer_stats` counts what a publication did. A backend
+without a render projection, such as Motrix, is refused by
+`require_perception_support()` and by the stack before a renderer is built.
+`scripts/examples/unisim_mjwarp_render_smoke.py` is a complete example, and
+`tests/test_perception_conformance.py` runs UniSim's frozen contract vectors
+through the real renderer over both producers.
+[Perception co-design impact assessment](perception-codesign.md) records what
+the co-design keeps, changes, and removes in this repository.
+
+---
+
+## 2. MuJoCo / MJX demo bridge (`scripts/examples/mujoco_demo.py`)
+
+The `uniraster` package is simulator-agnostic: it takes camera and link poses
+as tensors (see section 3). [`scripts/examples/mujoco_demo.py`](../scripts/examples/mujoco_demo.py)
+is a demo-only bridge at the sensor level and is not exported by the package.
+It predates the contract path above and reads `mjModel` and `mjData` itself,
+which the contract path never does; prefer the contract path for a UniSim
+backend, and keep the bridge for a bare MuJoCo or MJX loop, or for the Metal
+renderer on macOS, which the CUDA-only contract renderer does not serve. MuJoCo
+and MJX deliver fast multi-joint contact dynamics, but visual RL in MuJoCo is
+traditionally bottlenecked by single-threaded OpenGL/EGL/OSMesa context
+switching or MJX's simplified ray-caster. `attach_uniraster_to_mujoco` extracts
+all dynamic body geometries directly from `mjModel` and renders batched
+`(N, H, W, 4)` photorealistic RGB-D directly from `mjData.xpos / mjData.xquat`
+(or MJX GPU arrays) with **zero EGL/OpenGL contexts**. Run examples from the
+repository root as `scripts.examples` modules:
 
 ```python
 import mujoco
@@ -37,7 +98,7 @@ rgbd_batch = bridge.render_mjdata_batch(mj_datas)
 
 ---
 
-## 2. Adapting Any Custom Physics Engine (Newton, Warp, Brax, Genesis, PyBullet)
+## 3. Adapting Any Custom Physics Engine (Newton, Warp, Brax, Genesis, PyBullet)
 
 To connect **any** custom physics solver to UniRaster:
 1. Register each articulated link or rigid object mesh once in right-handed meters (`+X fwd, +Y left, +Z up`) via `DynamicMeshRegistry` (or `load_urdf_dynamic_links("robot.urdf")`).
