@@ -43,6 +43,7 @@ dependencies = [
 
 [project.optional-dependencies]
 mujoco = ["mujoco>=4.1.0"]
+optix = ["warp-optix==0.4.0; python_version >= '3.12'"]
 media = ["Pillow>=10.0", "opencv-python-headless>=4.8", "scipy>=1.10"]
 
 [project.urls]

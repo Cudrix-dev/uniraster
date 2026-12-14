@@ -21,6 +21,7 @@ UniRaster 实现了 UniSim 的 `BatchRenderer` 契约：从单一标准视觉场
 - 🌍 **一个场景，所有世界共用** —— 全部环境共享同一个只读 Scene Capsule。
 - ⚡ **纯设备端热路径** —— 在调用方 stream 上输出持久化 `(num_envs, num_cameras, H, W, 4)` FP16 RGB-D，无主机回读。
 - 🤖 **灵活场景** —— 支持平面、球体、立方体、圆柱、胶囊体、椭球与三角网格，支持固定/挂载相机与多智能体互遮挡。
+- **可选 OptiX 后端** —— 在 Python 3.12+ 上通过 `warp-optix` 输出光线追踪 RGB-D，与 SplitSpace 共用后端无关的场景、位姿、相机和输出契约。
 
 ## 📦 安装
 
@@ -60,6 +61,10 @@ rgbd = result.rgbd  # [64, 1, 128, 128, 4]：RGB 位于 [0, 1]，第 4 通道为
 ```
 
 相同行数的下一次调用会复用 `result.rgbd`，需要跨调用保留画面时请自行复制。上文的 `poses` 是以 `body_state_required=True` 创建的 MJWarp backend 返回的 tracked-body 视图，完整示例见 [`scripts/examples/unisim_mjwarp_render_smoke.py`](scripts/examples/unisim_mjwarp_render_smoke.py)。UniSim 将插件标记为 `available` 后，`unisim.create_batch_renderer("uniraster", ...)` 会分发到同一个渲染器。
+
+OptiX 后端需要在 Python 3.12+ 和兼容的 NVIDIA OptiX 驱动环境下安装 `uniraster[optix]`，并在同一工厂函数中传入 `backend="optix"`。它支持相同的几何与 Tensor 生命周期，不 import 或访问仿真器私有 model/data；目前不支持透明度、相机过滤或 CUDA Graph，且有界几何必须留在各自环境单元内。
+
+![SpatialRT 与 OptiX 的 RGB-D 对比](docs/images/optix-splitspace-rgbd.png)
 
 ## 🛠️ 开发
 

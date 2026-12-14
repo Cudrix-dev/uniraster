@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .batch_render import SplitSpaceBatchRenderer, create_batch_renderer
     from .ops.compiler import ensure_uniraster_cuda_lib, ensure_uniraster_metal_lib, get_runtime_diagnostics
     from .ops.esdf import ESDFCollider
+    from .optix_render import OptixBatchRenderer
     from .sensors import (
         DynamicMeshRegistry,
         GBufferSplitSpaceSensor,
@@ -41,6 +42,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "get_runtime_diagnostics": (".ops.compiler", "get_runtime_diagnostics"),
     "create_batch_renderer": (".batch_render", "create_batch_renderer"),
     "SplitSpaceBatchRenderer": (".batch_render", "SplitSpaceBatchRenderer"),
+    "OptixBatchRenderer": (".optix_render", "OptixBatchRenderer"),
     "ESDFCollider": (".ops.esdf", "ESDFCollider"),
     "DynamicMeshRegistry": (".sensors", "DynamicMeshRegistry"),
     "SplitSpaceCameraCfg": (".sensors", "SplitSpaceCameraCfg"),

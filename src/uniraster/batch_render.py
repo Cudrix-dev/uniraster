@@ -463,9 +463,17 @@ def create_batch_renderer(
     num_cameras: int = 1,
     width: int = 64,
     height: int = 64,
+    *,
+    backend: str = "splitspace",
     **kwargs: Any,
 ) -> BatchRenderer:
-    """Construct the UniSim-discoverable SplitSpace batch renderer."""
+    """Construct the UniSim-discoverable renderer with the selected backend."""
+    if backend == "optix":
+        from .optix_render import OptixBatchRenderer
+
+        return OptixBatchRenderer(num_envs, num_cameras, width, height, **kwargs)
+    if backend != "splitspace":
+        raise ValueError(f"unknown UniRaster backend {backend!r}; expected 'splitspace' or 'optix'")
     return SplitSpaceBatchRenderer(num_envs, num_cameras, width, height, **kwargs)
 
 

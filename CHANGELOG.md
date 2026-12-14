@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **OptiX batch renderer:** add an optional `backend="optix"` implementation of the UniSim `BatchRenderer` contract, with backend-neutral scene/pose inputs, shared mesh GAS, per-world instance refits, analytic primitives and planes, and persistent FP16 RGB-D Torch output. Add the pinned `optix` extra for Python 3.12+, native conformance coverage, documentation, and a reproducible SpatialRT/OptiX visual and throughput comparison.
+
 ## 0.2.1 - 2026-12-14
 
 - **Visual domain randomization:** port SpatialRT's Visual DR architecture to both native CUDA and Metal backends. Randomize camera mounting and intrinsics, dynamic-link materials, key lighting, and procedural tabletops per episode; apply photometric and RGB-D sensor degradation with per-frame noise, dropout, and quantization.
