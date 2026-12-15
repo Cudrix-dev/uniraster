@@ -6,16 +6,22 @@
 This is the consumer path from physics to pixels. It uses public API only:
 
     unisim.create_backend("mjwarp", ..., body_state_required=True)
-    backend.get_render_scene_description()   cold path: the canonical visual scene
-    backend.get_render_cameras(...)          cold path: OpenGL camera specs
-    uniraster.create_batch_renderer(...)     the plugin entry point
-    renderer.materialize / bind_pose_layout / bind_cameras
-    backend.get_tracked_body_views(...)      hot path: device-resident body poses
-    renderer.update_pose_tensor / render_tensor
+    unisim.require_perception_support(...)       negotiate before constructing
+    unisim.perception.PerceptionStack(...)       the frozen reference consumer
+    backend.get_render_cameras(...)              cold path: OpenGL camera specs
+    uniraster.create_batch_renderer(...)         the plugin entry point
+    renderer.bind_cameras
+    stack.publish()                              hot path: one read of the pose plane
+    renderer.render_tensor
 
-It checks that the frames are not degenerate and follow the simulated poses,
-then measures render throughput. It needs the MJWarp runtime (``mujoco-warp``,
-``warp-lang``), MuJoCo, and an NVIDIA GPU:
+The stack projects the visual scene, hands it to the factory that builds the
+renderer, binds the renderer to the backend's body-pose plane, and publishes
+one pose view per physics boundary. On MJWarp that view aliases the backend's
+device-resident tensors, so a publication transfers nothing; the same code
+binds a MuJoCo or Motrix backend, over a packed packet where the backend is a
+host bridge. It checks that the frames are not degenerate and follow the
+simulated poses, then measures render throughput. It needs the MJWarp runtime
+(``mujoco-warp``, ``warp-lang``), MuJoCo, and an NVIDIA GPU:
 
     python scripts/examples/unisim_mjwarp_render_smoke.py
     python scripts/examples/unisim_mjwarp_render_smoke.py --worlds 256 1024 --size 128 256
@@ -32,6 +38,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 import unisim
+from unisim.perception import PerceptionStack
 from unisim.scene import SceneCfg
 
 import uniraster
@@ -104,11 +111,11 @@ def build_backend(model_file: Path, num_envs: int, seed: int) -> unisim.SimBacke
     return backend
 
 
-def render(renderer, backend, body_names: tuple[str, ...]) -> Any:
-    """Run one hot-path step: read the body poses, bind them, and render."""
-    poses = backend.get_tracked_body_views(body_names)
-    renderer.update_pose_tensor(unisim.PoseTensorView(body_names, poses.pos_w, poses.quat_w))
-    return renderer.render_tensor()
+def render(stack: PerceptionStack) -> Any:
+    """Run one hot-path step: publish the pose plane to the renderer, and render."""
+    assert stack.renderer is not None
+    stack.publish()
+    return stack.renderer.render_tensor()
 
 
 def check_frames(
@@ -208,39 +215,45 @@ def main() -> int:
     for num_envs in arguments.worlds:
         backend = build_backend(model_file, num_envs, seed=num_envs)
         try:
-            scene = backend.get_render_scene_description()
-            body_names = scene.body_names
+            unisim.require_perception_support(
+                backend.get_perception_capabilities(), "body_pose", "render_scene"
+            )
             control = torch.zeros((num_envs, backend.num_actuators), dtype=torch.float32, device="cuda")
             for size in arguments.size:
                 cameras = backend.get_render_cameras(arguments.cameras, width=size, height=size)
                 torch.cuda.reset_peak_memory_stats()
-                renderer = uniraster.create_batch_renderer(
-                    num_envs=num_envs,
-                    num_cameras=len(cameras),
-                    width=size,
-                    height=size,
-                    device=arguments.device,
-                )
+
+                def factory(scene: Any, size: int = size) -> Any:
+                    return uniraster.create_batch_renderer(
+                        num_envs=num_envs,
+                        num_cameras=len(cameras),
+                        width=size,
+                        height=size,
+                        device=arguments.device,
+                    )
+
+                stack = PerceptionStack(backend, renderer=factory, device=arguments.device)
                 try:
-                    renderer.materialize(scene)
-                    renderer.bind_pose_layout(body_names)
-                    renderer.bind_cameras(cameras)
+                    assert stack.renderer is not None
+                    stack.renderer.bind_cameras(cameras)
 
                     def step() -> None:
-                        render(renderer, backend, body_names)
+                        render(stack)
 
                     def step_with_physics() -> None:
                         backend.step_tensor(control)
-                        render(renderer, backend, body_names)
+                        render(stack)
 
                     step()
-                    poses = backend.get_tracked_body_views(body_names)
-                    frames = render(renderer, backend, body_names).rgbd.clone()
+                    frames = render(stack).rgbd.clone()
+                    # The pose plane is the latest completed physics boundary.
+                    positions = stack.publish().pos_w.clone()
                     print(
                         f"  {num_envs} worlds x {len(cameras)} cameras x {size}x{size}: "
-                        f"{tuple(frames.shape)} {frames.dtype} {frames.device}"
+                        f"{tuple(frames.shape)} {frames.dtype} {frames.device}; pose plane "
+                        f"{stack.poses.transfer.value}, {stack.poses.transfer_stats}"
                     )
-                    failures = check_frames(frames, poses.pos_w.clone(), cameras)
+                    failures = check_frames(frames, positions, cameras)
                     render_seconds = seconds_per_call(step, arguments.iters)
                     physics_seconds = seconds_per_call(step_with_physics, arguments.iters)
                     peak_gib = torch.cuda.max_memory_allocated() / 1024**3
@@ -258,7 +271,7 @@ def main() -> int:
                     if not failures:
                         print("    checks: passed")
                 finally:
-                    renderer.close()
+                    stack.close()
         finally:
             backend.close()
     print("RESULT:", "FAILED" if failed else "PASSED")

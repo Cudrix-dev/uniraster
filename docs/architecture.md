@@ -30,11 +30,22 @@ backend-neutral `BatchRenderer` contract. `materialize()` binds one canonical
 `RenderSceneDescription`; `bind_cameras()` converts static geoms to a Scene Capsule
 and dynamic geoms to one shared mesh per body. Fixed and body-mounted cameras use
 only OpenGL axes and are resolved on the cold path, where their offsets and clipping
-planes are uploaded once into device-resident buffers. Tensor pose updates retain
-caller-owned `pos_w` and `quat_w` views, while rendering converts coordinates into
-preallocated scratch on the caller's current stream. The full tensor output and each
-requested row-count selection are persistent renderer-owned buffers. No NumPy pose,
-host image, or host-device conversion path is provided.
+planes are uploaded once into device-resident buffers. A camera belongs to the
+environment frame its scene is expressed in: a mounted camera rides its body, and a
+fixed camera keeps its offset from the `env_origins` frame origin, so the whole
+environment, static geometry and cameras together, can be placed anywhere. Tensor
+pose updates retain caller-owned `pos_w` and `quat_w` views, while rendering
+converts coordinates into preallocated scratch on the caller's current stream. The
+full tensor output and each requested row-count selection are persistent
+renderer-owned buffers. No NumPy pose, host image, or host-device conversion path is
+provided.
+
+The renderer is a plugin of the perception co-design
+([impact assessment](perception-codesign.md)). UniSim converts engine state into the
+scene and the body poses and the plugin never reads a native model;
+`unisim.perception.PerceptionStack` binds this renderer to a backend's body-pose
+plane, the same view a ray caster reads, and `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION`
+is the contract version this package declares to the UniSim plugin factory.
 
 The UniSim adapter currently supports CUDA, a shared vertical FOV across each bound
 camera set, and no transparency or camera filters. Unsupported features fail closed
@@ -60,7 +71,7 @@ UniRaster/
 │   ├── world/             # SceneCapsule loader and checks, WorldMutator
 │   └── cli.py             # uniraster info | compile | inspect | smoke-test
 ├── scripts/
-│   ├── examples/          # runnable examples; mujoco_demo.py is a demo-only MuJoCo bridge
+│   ├── examples/          # runnable examples; unisim_mjwarp_render_smoke.py is the contract path
 │   └── benchmarks/        # throughput and 3D-ESDF benchmarks
 ├── tests/
 └── docs/

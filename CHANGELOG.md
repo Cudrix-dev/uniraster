@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Implemented the UniRaster half of the UniSim perception co-design (unilabsim/unisim#632); see [docs/perception-codesign.md](docs/perception-codesign.md) for the impact assessment. The package's runtime dependency is unchanged.
+- Added `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION` (`1`), the perception contract version the package is built against; the UniSim plugin factory reads it before it constructs a renderer and refuses a plugin built against another version. UniSim now declares the plugin `available`, so `unisim.create_batch_renderer("uniraster", ...)` dispatches to this package.
+- Added `tests/test_perception_conformance.py`: UniSim's frozen reference consumer and contract vectors (`assert_perception_stack_conformance`) run with the real CUDA renderer over MuJoCo (`HOST_BRIDGE` packet published to CUDA) and MJWarp (`DEVICE_RESIDENT` aliased pose view), covering the quaternion convention, static and dynamic rows, selected rows, reset, rebuild, device, close, and a fixed camera under non-zero `env_origins`; an engine without a render projection (Motrix) is refused before a renderer is constructed.
+- **Fixed:** a fixed camera ignored `env_origins`. The scene moved with its environment origin while the camera stayed at its world offset, so a non-zero origin took the camera out of its scene. A fixed camera now belongs to its environment frame and keeps its offset from the origin, as a mounted camera rides its body. Renders with zero origins are unchanged.
+- **Changed (documentation and examples):** the README quick start, `docs/adapters.md`, and `scripts/examples/unisim_mjwarp_render_smoke.py` bind the renderer with `unisim.perception.PerceptionStack`, the reference consumer, instead of assembling a pose view from `get_tracked_body_views()` by hand. `scripts/examples/mujoco_demo.py` stays as the sensor-level bridge for a bare MuJoCo or MJX loop and for Metal on macOS.
+
 ## 0.2.1 - 2026-12-14
 
 - **Visual domain randomization:** port SpatialRT's Visual DR architecture to both native CUDA and Metal backends. Randomize camera mounting and intrinsics, dynamic-link materials, key lighting, and procedural tabletops per episode; apply photometric and RGB-D sensor degradation with per-frame noise, dropout, and quantization.
