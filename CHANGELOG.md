@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-- **Removed:** the `third_party/unisim` git submodule and the local-path `unisim-core` source override; `unisim-core~=2.11.0` now resolves from PyPI. Clone and CI no longer need `--recurse-submodules`.
+## 0.3.2 - 2026-12-15
+
+- **Fixed:** SplitSpace CUDA v4 `SharedTriV4` rasterization anchored barycentric edge functions to the global origin, causing FP32 cancellation on large world offsets and leaking back-face or background pixels along shared edges near sphere poles (issue #13). Edge equations are now anchored to vertex C with explicit FP32 arithmetic, keeping dynamic geometry watertight for both fixed and mounted 6-DoF cameras; adds regression coverage across resolutions `8×8`–`128×128`.
 
 ## 0.3.1 - 2026-12-15
 
