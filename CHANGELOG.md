@@ -4,6 +4,12 @@
 
 - **Removed:** the `third_party/unisim` git submodule and the local-path `unisim-core` source override; `unisim-core~=2.11.0` now resolves from PyPI. Clone and CI no longer need `--recurse-submodules`.
 
+## 0.3.1 - 2026-12-15
+
+- **SplitSpace CUDA v4 performance:** hardware seamless `RGBA16F` layered cubemap TMU sampling, single-launch GPU batch-state preparation, L2-cache-aware dynamic `uint16_t` tile chunking with a 1D flattened grid (removing the `65,535` per-launch ceiling), pre-normalized `SharedTriV4` triangle setup, `<HAS_TABLETOP>` specialization, and `__stcs`/`__ldg` streaming stores. On RTX 4090 (`128×128`) the official OptiX comparison reaches up to `4.33M FPS` (`3.66×–5.40×` OptiX, `6.10×–6.65×` `0.3.0` SplitSpace) while cutting process VRAM by `4.23×–6.46×`; verified on RTX 6000D (`sm_120`).
+- **Fixed-camera fast path:** when every bound camera has `mount_body=None`, bake a native `1:1` `[C, H, W, 4]` FP16 static background on the cold path (`bake_fixed_views_from_mesh_gpu`) and composite dynamic triangles over it on the hot path; mounted 6-DoF cameras automatically use the full 360° cubemap light-field path. Align SplitSpace static/dynamic shading and `fov_y` focal length with the OptiX batch renderer, reducing official-scene RGB MAE from `0.1936` to `0.00137` and depth MAE from `6.25 cm` to `0.028 mm`.
+- **Changed:** resolve `unisim-core~=2.11.0` from PyPI and remove the `third_party/unisim` git submodule.
+
 ## 0.3.0 - 2026-12-15
 
 - **OptiX batch renderer:** add an optional `backend="optix"` implementation of the UniSim `BatchRenderer` contract, with backend-neutral scene/pose inputs, shared mesh GAS, per-world instance refits, analytic primitives and planes, and persistent FP16 RGB-D Torch output. Add the pinned `optix` extra for Python 3.12+, native conformance coverage, documentation, and a reproducible SpatialRT/OptiX visual and throughput comparison. Verify binary-only OptiX installation in the PyPI release workflow.
