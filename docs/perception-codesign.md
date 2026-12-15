@@ -75,13 +75,13 @@ the same `env_origins` pass on the renderer alone.
 - The package's runtime imports are unchanged: it needs nothing from UniSim
   beyond what 0.2.1 already imported (`unisim.perception.batch_render`,
   `unisim.perception.descriptors`, `unisim.utils.math`, and
-  `unisim.scene.entity_state`), so `pyproject.toml` keeps
-  `unisim-core>=2.10.0`.
+  `unisim.scene.entity_state`). UniSim 2.11.0 is the release that declares
+  the plugin `available` and publishes the co-design, so `pyproject.toml`
+  requires `unisim-core~=2.11.0`.
 - The conformance test and the stack example need the co-design UniSim
   (`unisim.perception.PerceptionStack`, `unisim.conformance`). In this
-  repository that is the `third_party/unisim` submodule; the pull request of
-  this assessment pins it to the UniSim co-design branch and must be re-pinned
-  to the merged `main` commit before it merges, after the UniSim pull request.
+  repository that is the `third_party/unisim` submodule, pinned to the UniSim
+  2.11.0 release commit.
 - The engine slices of the conformance test need a CUDA device and their
   optional runtimes (`mjbatch` for the MuJoCo backend, `mujoco_warp`); without
   them the module skips.
