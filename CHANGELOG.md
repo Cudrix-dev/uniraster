@@ -1,13 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2026-12-15
 
 - **OptiX batch renderer:** add an optional `backend="optix"` implementation of the UniSim `BatchRenderer` contract, with backend-neutral scene/pose inputs, shared mesh GAS, per-world instance refits, analytic primitives and planes, and persistent FP16 RGB-D Torch output. Add the pinned `optix` extra for Python 3.12+, native conformance coverage, documentation, and a reproducible SpatialRT/OptiX visual and throughput comparison. Verify binary-only OptiX installation in the PyPI release workflow.
-- Implemented the UniRaster half of the UniSim perception co-design (unilabsim/unisim#632); see [docs/perception-codesign.md](docs/perception-codesign.md) for the impact assessment. The package's runtime dependency is unchanged.
+- Implemented the UniRaster half of the UniSim perception co-design (unilabsim/unisim#632); see [docs/perception-codesign.md](docs/perception-codesign.md) for the impact assessment. The package's runtime imports are unchanged; its dependency floor is raised with this release (see below).
 - Added `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION` (`1`), the perception contract version the package is built against; the UniSim plugin factory reads it before it constructs a renderer and refuses a plugin built against another version. UniSim now declares the plugin `available`, so `unisim.create_batch_renderer("uniraster", ...)` dispatches to this package.
 - Added `tests/test_perception_conformance.py`: UniSim's frozen reference consumer and contract vectors (`assert_perception_stack_conformance`) run with the real CUDA renderer over MuJoCo (`HOST_BRIDGE` packet published to CUDA) and MJWarp (`DEVICE_RESIDENT` aliased pose view), covering the quaternion convention, static and dynamic rows, selected rows, reset, rebuild, device, close, and a fixed camera under non-zero `env_origins`; an engine without a render projection (Motrix) is refused before a renderer is constructed.
 - **Fixed:** a fixed camera ignored `env_origins`. The scene moved with its environment origin while the camera stayed at its world offset, so a non-zero origin took the camera out of its scene. A fixed camera now belongs to its environment frame and keeps its offset from the origin, as a mounted camera rides its body. Renders with zero origins are unchanged.
 - **Changed (documentation and examples):** the README quick start, `docs/adapters.md`, and `scripts/examples/unisim_mjwarp_render_smoke.py` bind the renderer with `unisim.perception.PerceptionStack`, the reference consumer, instead of assembling a pose view from `get_tracked_body_views()` by hand. `scripts/examples/mujoco_demo.py` stays as the sensor-level bridge for a bare MuJoCo or MJX loop and for Metal on macOS.
+- **Dependency:** raised `unisim-core` from `>=2.10.0` to `~=2.11.0`, the release that declares this plugin `available` and publishes the perception co-design contract the package declares (`UNISIM_PERCEPTION_CONTRACT_VERSION`). The `third_party/unisim` submodule is pinned to the UniSim 2.11.0 release commit.
 
 ## 0.2.1 - 2026-12-14
 
