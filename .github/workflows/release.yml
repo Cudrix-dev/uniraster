@@ -157,9 +157,42 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  verify-optix-wheel:
+    name: Verify OptiX binary-only installation
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: false
+      - name: Build source distribution and universal wheel
+        run: uv build --sdist --wheel --out-dir dist
+      - name: Install OptiX runtime and UniRaster using binary wheels only
+        run: |
+          uv venv --python 3.12 .optix-venv
+          wheel="$(ls dist/*.whl)"
+          uv pip install --python .optix-venv/bin/python --reinstall --only-binary :all: \
+            "uniraster[optix] @ file://${PWD}/${wheel}"
+      - name: Check installed OptiX modules without initializing a GPU
+        run: |
+          .optix-venv/bin/python - <<'EOF'
+          import importlib.util
+          import uniraster
+          from uniraster.optix_render import OptixBatchRenderer
+
+          assert importlib.util.find_spec("warp") is not None
+          assert importlib.util.find_spec("warp_optix") is not None
+          assert importlib.util.find_spec("optix") is not None
+          assert OptixBatchRenderer.renderer_type == "uniraster-optix"
+          assert uniraster.create_batch_renderer(backend="splitspace") is not None
+          EOF
+
   publish:
     name: Publish to PyPI
-    needs: [build-dists, build-cuda-wheel, build-macos-wheel]
+    needs: [build-dists, build-cuda-wheel, build-macos-wheel, verify-optix-wheel]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     timeout-minutes: 10
     runs-on: ubuntu-latest

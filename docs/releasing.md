@@ -26,13 +26,15 @@ uv run --frozen twine check dist/*
 
 The release publishes four artifacts: the sdist, a pure-Python `py3-none-any` fallback wheel with bundled native sources, a precompiled Linux x86_64 CUDA wheel (`py3-none-manylinux_2_28_x86_64` with SASS for `sm_80`–`sm_120` plus PTX, built in `.github/scripts/build_cuda_wheel.sh`), and a precompiled macOS universal2 Metal wheel (built and GPU-tested in `.github/scripts/build_macos_wheel.sh`). Verify that the pure wheel contains `uniraster/_csrc/splitspace_kernels.cu`, `splitspace_kernels.h`, the Metal sources, and `uniraster/_version.py`, and that the platform wheels include `uniraster/_bin/libuniraster_cuda.so` or `libuniraster_metal.dylib` respectively.
 
+Every artifact also contains the OptiX backend. The `verify-optix-wheel` release job installs `uniraster[optix]` on Python 3.12 with `--only-binary :all:` and checks the installed modules without initializing a GPU. This proves that `warp-optix`, `pyoptix`, and `warp-lang` come from prebuilt wheels rather than local C++/CUDA builds. The first render still performs OptiX device JIT compilation and caches the result; no local C++ compiler, CUDA Toolkit, or OptiX SDK is required.
+
 ## Publish
 
 1. Update `project.version` in `pyproject.toml` and the development fallback in `src/uniraster/_version.py`.
 2. Run `uv lock` and commit the resulting `uv.lock` together with the version change.
 3. Run the local preflight from a clean checkout.
 4. Wait for the CI workflow to pass on the commit to be released.
-5. Create and push a `vX.Y.Z` tag matching `project.version`. The release workflow verifies the tag and CI status, builds and smoke-tests the sdist, pure-Python fallback wheel, precompiled Linux CUDA wheel, and precompiled macOS Metal wheel, publishes all four through PyPI Trusted Publishing (`pypi` environment), and creates the GitHub Release. Pushing the tag again will not overwrite an existing PyPI version (`skip-existing: true`).
+5. Create and push a `vX.Y.Z` tag matching `project.version`. The release workflow verifies the tag and CI status, builds and smoke-tests the sdist, pure-Python fallback wheel, precompiled Linux CUDA wheel, and precompiled macOS Metal wheel, verifies the OptiX binary-only installation, publishes all four through PyPI Trusted Publishing (`pypi` environment), and creates the GitHub Release. Pushing the tag again will not overwrite an existing PyPI version (`skip-existing: true`).
 6. Verify `uvx --from uniraster uniraster info` in a clean environment after the upload completes.
 
 For an emergency manual upload from a trusted machine, run `uv build` followed by `uv publish`. Prefer the release workflow so the uploaded artifacts are reproducible and audited.
