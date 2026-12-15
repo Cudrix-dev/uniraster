@@ -2136,7 +2136,7 @@ dev = [
 
 [[package]]
 name = "unisim-core"
-version = "2.10.0"
+version = "2.10.1"
 source = { editable = "third_party/unisim" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },

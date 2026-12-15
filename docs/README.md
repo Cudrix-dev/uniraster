@@ -9,7 +9,7 @@ UniRaster renders photorealistic RGB-D for embodied AI without a graphics pipeli
 
 ## User guide
 
-- [Simulator Adapters](adapters.md): any physics engine that gives link poses as a tensor, plus a MuJoCo demo
+- [Simulator Adapters](adapters.md): a UniSim backend through the perception contracts, any physics engine that gives link poses as a tensor, plus a MuJoCo demo bridge
 - [Scene Capsules](scene_capsules.md): the capsule format, and baking from meshes
 - [Visual Domain Randomization](visual_dr.md): camera, material, light, tabletop, and RGB-D sensor DR on CUDA and Metal
 - [SpatialWorld-Bench](spatialworld_bench.md): `WorldMutator` and the paired evaluation protocol
@@ -17,6 +17,7 @@ UniRaster renders photorealistic RGB-D for embodied AI without a graphics pipeli
 ## Design
 
 - [Architecture](architecture.md): how SplitSpace splits a frame, the four kernels, and the code layout
+- [Perception Co-Design Impact Assessment](perception-codesign.md): what the UniSim × UniRaster × UniRay co-design keeps, changes, and removes here
 - [Releasing](releasing.md): reproducible uv builds and PyPI Trusted Publishing
 
 ## More

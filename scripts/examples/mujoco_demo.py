@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Demo-only MuJoCo (`mujoco>=3.1`) CPU/Metal and MJX/CUDA SplitSpace RGB-D bridge.
 
+This is the sensor-level path for a bare MuJoCo or MJX loop. For a simulator that
+runs as a UniSim backend, prefer the contract path of
+``unisim_mjwarp_render_smoke.py``: UniSim projects the scene and the body-pose
+plane, and ``unisim.perception.PerceptionStack`` binds the renderer without reading
+``mjModel`` or ``mjData`` (docs/adapters.md).
+
 The `uniraster` package is simulator-agnostic and takes link poses as tensors; this
 examples-only helper is not exported by the package. It extracts articulated robot links
 and dynamic object geoms directly from `mjModel`. On macOS, `device="metal"` (or the
