@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import subprocess
 import time
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import torch
 from PIL import Image, ImageDraw
 from unisim.perception.batch_render import CameraSpec, RenderSceneDescription
 from unisim.perception.descriptors import GeomType, PoseTensorView
+from unisim.utils.math import np_quat_mul
 
 import uniraster
 
@@ -273,16 +275,97 @@ def _throughput_chart(results: list[dict], output_dir: Path) -> None:
     canvas.save(output_dir / "optix-splitspace-throughput.png")
 
 
+def _motion_poses(pos: np.ndarray, quat: np.ndarray, phase: float) -> tuple[np.ndarray, np.ndarray]:
+    positions = pos.copy()
+    positions[0] += [0.45 * math.sin(phase), 0.10 * math.cos(phase), -0.02 + 0.06 * math.sin(2.0 * phase)]
+    positions[1] += [0.20 * math.cos(phase), 0.0, 0.15 + 0.20 * math.sin(2.0 * phase)]
+    positions[2] += [0.35 * math.cos(phase), 0.12 * math.sin(phase), 0.08 + 0.08 * math.sin(3.0 * phase)]
+    yaw = np.array([math.cos(phase), 0.0, 0.0, math.sin(phase)], dtype=np.float32)
+    quaternions = quat.copy()
+    quaternions[2] = np_quat_mul(yaw, quat[2])
+    return positions, quaternions
+
+
+def _video_comparison(scene, pos, quat, output_dir: Path, size: int, frames: int, fps: int) -> Path:
+    renderers = {
+        backend: _renderer(backend, 1, size, scene, pos, quat) for backend in ("splitspace", "optix")
+    }
+    output = output_dir / "optix-splitspace-motion.mp4"
+    label_height = 36
+    command = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{2 * size}x{size + label_height}",
+        "-r",
+        str(fps),
+        "-i",
+        "-",
+        "-c:v",
+        "libx264",
+        "-crf",
+        "20",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        str(output),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
+        assert encoder.stdin is not None
+        for frame_index in range(frames):
+            phase = 4.0 * math.pi * frame_index / max(frames - 1, 1)
+            positions, quaternions = _motion_poses(pos, quat, phase)
+            canvas = Image.new("RGB", (2 * size, size + label_height), "#11151b")
+            draw = ImageDraw.Draw(canvas)
+            seconds = frame_index / fps
+            draw.text((12, 10), "SpatialRT / SplitSpace", fill="#f2f4f8")
+            draw.text((size + 12, 10), f"UniRaster / OptiX  |  {seconds:.2f}s", fill="#f2f4f8")
+            for column, backend in enumerate(("splitspace", "optix")):
+                renderer = renderers[backend]
+                renderer.update_pose_tensor(
+                    PoseTensorView(
+                        scene.body_names,
+                        torch.as_tensor(positions, device="cuda").unsqueeze(0),
+                        torch.as_tensor(quaternions, device="cuda").unsqueeze(0),
+                    )
+                )
+                rgbd = renderer.render_tensor().rgbd[0, 0]
+                rgb = (rgbd[..., :3].float().clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+                canvas.paste(Image.fromarray(rgb), (column * size, label_height))
+            encoder.stdin.write(canvas.tobytes())
+    for renderer in renderers.values():
+        renderer.close()
+    return output
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--worlds", type=int, nargs="+", default=[256, 1024, 4096])
     parser.add_argument("--size", type=int, default=128)
     parser.add_argument("--visual-size", type=int, default=384)
     parser.add_argument("--iters", type=int, default=100)
+    parser.add_argument("--video", action="store_true", help="render a moving side-by-side MP4 instead")
+    parser.add_argument("--video-frames", type=int, default=96)
+    parser.add_argument("--video-fps", type=int, default=24)
+    parser.add_argument("--video-size", type=int, default=320)
     parser.add_argument("--output-dir", type=Path, default=Path("build/optix-comparison"))
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     scene, pos, quat = _scene()
+    if args.video:
+        output = _video_comparison(
+            scene, pos, quat, args.output_dir, args.video_size, args.video_frames, args.video_fps
+        )
+        print(f"Wrote {output}")
+        return
     report = {
         "device": torch.cuda.get_device_name(0),
         "torch": torch.__version__,
