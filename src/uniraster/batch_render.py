@@ -62,7 +62,7 @@ class SplitSpaceBatchRenderer(BatchRenderer):
         height: int = 64,
         *,
         device: str = "cuda:0",
-        face_res: int = 128,
+        face_res: int = 256,
         max_scratch_cams: int = 8192,
     ) -> None:
         for name, value in (
@@ -99,8 +99,12 @@ class SplitSpaceBatchRenderer(BatchRenderer):
         self._tensor_pos: Any = None
         self._tensor_quat: Any = None
         self._far: Any = None
+        self._camera_body_ids: Any = None
+        self._camera_far_f32: Any = None
         self._camera_offset_pos: Any = None
         self._camera_offset_quat: Any = None
+        self._all_cameras_fixed: bool = False
+        self._fixed_bg_rgbd: Any = None
         self._tensor_results: dict[int, RenderTensorResult] = {}
         self._tensor_selection_results: dict[int, RenderTensorResult] = {}
         self._closed = False
@@ -272,16 +276,17 @@ class SplitSpaceBatchRenderer(BatchRenderer):
 
     def _build_sensor(self, scene: RenderSceneDescription, cameras: tuple[_BoundCamera, ...]) -> None:
         self._drop_sensor()
-        from .baker.mesh_baker import bake_capsule_from_mesh_gpu
+        from .baker.mesh_baker import bake_capsule_from_mesh_gpu, bake_fixed_views_from_mesh_gpu
         from .sensors.config import SplitSpaceCameraCfg
         from .sensors.lightfield import SplitSpaceSensor
 
         converted = convert_scene(scene, tuple(camera.spec for camera in cameras))
         probes = np.asarray([camera.offset_pos for camera in cameras], dtype=np.float32)
         max_far = max(camera.spec.far for camera in cameras)
+        all_fixed = all(camera.body_id < 0 for camera in cameras)
         with tempfile.TemporaryDirectory(prefix="uniraster-scene-") as directory:
             capsule = Path(directory) / "scene.npz"
-            if converted.static_vertices.size:
+            if converted.static_vertices.size and not all_fixed:
                 bake_capsule_from_mesh_gpu(
                     converted.static_vertices,
                     converted.static_triangles,
@@ -292,6 +297,7 @@ class SplitSpaceBatchRenderer(BatchRenderer):
                     device=self._device,
                     cast_sun_shadows=False,
                     compute_esdf=False,
+                    unisim_shading=True,
                 )
             else:
                 face_res = 8
@@ -325,48 +331,60 @@ class SplitSpaceBatchRenderer(BatchRenderer):
         self._far = torch.as_tensor(
             [camera.spec.far for camera in cameras], dtype=torch.float16, device=self._sensor.dev
         ).view(1, self._num_cameras, 1, 1, 1)
+        self._camera_body_ids = torch.as_tensor(
+            [camera.body_id for camera in cameras], dtype=torch.int32, device=self._sensor.dev
+        ).contiguous()
+        self._camera_far_f32 = torch.as_tensor(
+            [float(camera.spec.far) for camera in cameras], dtype=torch.float32, device=self._sensor.dev
+        ).contiguous()
         self._camera_offset_pos = torch.as_tensor(
             np.stack([camera.offset_pos for camera in cameras]),
             dtype=torch.float32,
             device=self._sensor.dev,
-        )
+        ).contiguous()
         self._camera_offset_quat = torch.as_tensor(
             np.stack([camera.offset_quat for camera in cameras]),
             dtype=torch.float32,
             device=self._sensor.dev,
-        )
+        ).contiguous()
+        self._all_cameras_fixed = all_fixed
+        if self._all_cameras_fixed:
+            self._fixed_bg_rgbd = bake_fixed_views_from_mesh_gpu(
+                converted.static_vertices,
+                converted.static_triangles,
+                converted.static_triangle_colors,
+                np.stack([camera.offset_pos for camera in cameras]).astype(np.float32),
+                np.stack([camera.offset_quat for camera in cameras]).astype(np.float32),
+                np.asarray([float(camera.spec.far) for camera in cameras], dtype=np.float32),
+                self._width,
+                self._height,
+                float(cameras[0].spec.fov_y),
+                device=self._sensor.dev,
+                cast_sun_shadows=False,
+            )
+        else:
+            self._fixed_bg_rgbd = None
         self._tensor_results.clear()
         self._tensor_selection_results.clear()
 
     def _render_all(self, env_origins: Any) -> Any:
-        import torch
-
-        cameras = self._require_bound_cameras()
+        self._require_bound_cameras()
         pos = self._tensor_pos if self._tensor_pos is not None else self._pose_pos
         quat = self._tensor_quat if self._tensor_quat is not None else self._pose_quat
-        origins = self._zero_origins if env_origins is None else env_origins
-        origins_per_camera = origins.repeat_interleave(self._num_cameras, dim=0)
-        camera_pos, camera_quat = self._camera_poses(cameras, pos, quat, origins)
-        cam_deg = self._sensor.convert_rh_cam_to_cuda_deg(camera_pos, camera_quat, origins_per_camera)
-        packed_poses = None
-        if self._sensor._has_user_dyn:
-            packed_poses = self._packed_poses
-            for axis in range(3):
-                torch.sub(pos[..., axis], origins[:, None, axis], out=packed_poses[..., axis])
-            packed_poses[..., 0].mul_(100.0)
-            packed_poses[..., 1].mul_(-100.0)
-            packed_poses[..., 2].mul_(100.0)
-            packed_poses[..., 3] = -quat[..., 1]
-            packed_poses[..., 4] = quat[..., 2]
-            packed_poses[..., 5] = -quat[..., 3]
-            packed_poses[..., 6] = quat[..., 0]
-        output = self._sensor.render_raw_cuda(
-            cam_deg,
-            packed_poses,
-            rgbd=True,
-            cams_per_world=self._num_cameras,
+        output = self._sensor.render_fused_batch(
+            pos,
+            quat,
+            env_origins,
+            self._camera_body_ids,
+            self._camera_offset_pos,
+            self._camera_offset_quat,
+            self._camera_far_f32,
+            self._packed_poses,
+            self._num_envs,
+            self._num_cameras,
+            fixed_bg_rgbd_f16=self._fixed_bg_rgbd,
+            all_cameras_fixed=self._all_cameras_fixed,
         ).view(self._num_envs, self._num_cameras, self._height, self._width, 4)
-        torch.minimum(output[..., 3:4], self._far, out=output[..., 3:4])
         return output
 
     def _camera_poses(
@@ -441,13 +459,20 @@ class SplitSpaceBatchRenderer(BatchRenderer):
 
     def _drop_sensor(self) -> None:
         if self._sensor is not None:
+            cm_owner = getattr(self._sensor, "_cubemap_owner", None)
+            if cm_owner is not None:
+                cm_owner.close()
             owner = getattr(self._sensor, "_rgb_texture_owner", None)
             if owner is not None:
                 owner.close()
         self._sensor = None
         self._far = None
+        self._camera_body_ids = None
+        self._camera_far_f32 = None
         self._camera_offset_pos = None
         self._camera_offset_quat = None
+        self._all_cameras_fixed = False
+        self._fixed_bg_rgbd = None
 
     def _require_open(self) -> None:
         if self._closed:

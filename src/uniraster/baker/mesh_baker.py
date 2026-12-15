@@ -177,15 +177,21 @@ def _raycast_mesh_gpu(
     tri_e2: torch.Tensor,
     tri_nrm: torch.Tensor,
     tri_rgb: torch.Tensor,
-    sky_dist_m: float = 40.0,
+    sky_dist_m: float | torch.Tensor = 40.0,
     cast_sun_shadows: bool = True,
+    unisim_shading: bool = False,
+    t_min_m: float = 0.04,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GPU Möller-Trumbore ray-tracer with sun shadows & hemisphere GI (no RT Cores required)."""
     dev = origins.device
     R = origins.shape[0]
     F_cnt = tri_v0.shape[0]
 
-    best_t = torch.full((R,), sky_dist_m, dtype=torch.float32, device=dev)
+    if isinstance(sky_dist_m, torch.Tensor):
+        max_t = sky_dist_m.to(device=dev, dtype=torch.float32).reshape(R)
+    else:
+        max_t = torch.full((R,), float(sky_dist_m), dtype=torch.float32, device=dev)
+    best_t = max_t.clone()
     best_fid = torch.full((R,), -1, dtype=torch.long, device=dev)
 
     r_chunk = 4096
@@ -198,6 +204,7 @@ def _raycast_mesh_gpu(
         d_b = dirs[r0:r1, None, :]
         bt = best_t[r0:r1]
         bf = best_fid[r0:r1]
+        mt_b = max_t[r0:r1, None]
 
         for f0 in range(0, F_cnt, f_chunk):
             f1 = min(F_cnt, f0 + f_chunk)
@@ -214,14 +221,14 @@ def _raycast_mesh_gpu(
 
             tvec = o_b - v0
             u = (tvec * pvec).sum(dim=-1) * inv_det
-            valid = valid & (u >= 0.0) & (u <= 1.0)
+            valid = valid & (u >= -1e-5) & (u <= 1.0 + 1e-5)
 
             qvec = torch.linalg.cross(tvec, e1, dim=-1)
             v = (d_b * qvec).sum(dim=-1) * inv_det
-            valid = valid & (v >= 0.0) & ((u + v) <= 1.0)
+            valid = valid & (v >= -1e-5) & ((u + v) <= 1.0 + 1e-5)
 
             t = (e2 * qvec).sum(dim=-1) * inv_det
-            valid = valid & (t > 0.04) & (t < sky_dist_m)
+            valid = valid & (t > t_min_m) & (t < mt_b)
 
             t_masked = torch.where(valid, t, torch.full_like(t, 1e9))
             min_t, min_j = t_masked.min(dim=-1)
@@ -232,15 +239,18 @@ def _raycast_mesh_gpu(
         best_t[r0:r1] = bt
         best_fid[r0:r1] = bf
 
-    up_z = dirs[:, 2].clamp(-1.0, 1.0)
-    sky_rgb = torch.stack(
-        [
-            0.62 - 0.18 * up_z.clamp_min(0.0),
-            0.74 - 0.12 * up_z.clamp_min(0.0),
-            0.90 - 0.04 * up_z.clamp_min(0.0),
-        ],
-        dim=-1,
-    )
+    if unisim_shading:
+        sky_rgb = torch.zeros((R, 3), dtype=torch.float32, device=dev)
+    else:
+        up_z = dirs[:, 2].clamp(-1.0, 1.0)
+        sky_rgb = torch.stack(
+            [
+                0.62 - 0.18 * up_z.clamp_min(0.0),
+                0.74 - 0.12 * up_z.clamp_min(0.0),
+                0.90 - 0.04 * up_z.clamp_min(0.0),
+            ],
+            dim=-1,
+        )
 
     hit_mask = best_fid >= 0
     out_rgb = sky_rgb.clone()
@@ -255,8 +265,12 @@ def _raycast_mesh_gpu(
         n_hit = torch.where(flip, -n_hit, n_hit)
         albedo = tri_rgb[fids]
 
-        sun_dir = F.normalize(torch.tensor([[0.45, 0.32, 0.83]], device=dev), dim=-1)
-        fill_dir = F.normalize(torch.tensor([[-0.50, -0.40, 0.76]], device=dev), dim=-1)
+        if unisim_shading:
+            sun_dir = F.normalize(torch.tensor([[-0.48, -0.36, 0.80]], device=dev), dim=-1)
+            fill_dir = F.normalize(torch.tensor([[0.42, 0.55, 0.72]], device=dev), dim=-1)
+        else:
+            sun_dir = F.normalize(torch.tensor([[0.45, 0.32, 0.83]], device=dev), dim=-1)
+            fill_dir = F.normalize(torch.tensor([[-0.50, -0.40, 0.76]], device=dev), dim=-1)
 
         shadow = torch.ones((len(hit_idx),), dtype=torch.float32, device=dev)
         if cast_sun_shadows and F_cnt <= 35000:
@@ -289,15 +303,118 @@ def _raycast_mesh_gpu(
         ndl_sun = (n_hit * sun_dir).sum(dim=-1).clamp_min(0.0) * shadow
         ndl_fill = (n_hit * fill_dir).sum(dim=-1).clamp_min(0.0)
         hemi = 0.5 * n_hit[:, 2] + 0.5
-        amb = 0.28 + 0.18 * hemi
-        shade = (amb + 0.72 * ndl_sun + 0.22 * ndl_fill).unsqueeze(-1)
-        lin = albedo * shade
-        srgb = (
-            ((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14)).clamp(0.0, 1.0).pow(1.0 / 2.2)
-        )
-        out_rgb[hit_idx] = srgb
+        if unisim_shading:
+            amb = torch.stack(
+                [
+                    0.30 + 0.16 * hemi + 0.08 * (1.0 - hemi),
+                    0.31 + 0.16 * hemi + 0.06 * (1.0 - hemi),
+                    0.33 + 0.17 * hemi + 0.03 * (1.0 - hemi),
+                ],
+                dim=-1,
+            )
+            diff_sun = 0.68 * ndl_sun
+            diff_fill = 0.28 * ndl_fill
+            half_vec = F.normalize(sun_dir - d_hit, dim=-1)
+            spec = (0.12 * (n_hit * half_vec).sum(dim=-1).clamp_min(0.0).pow(48.0)).unsqueeze(-1)
+            shade_rgb = torch.stack(
+                [
+                    amb[:, 0] + diff_sun * 1.04 + diff_fill * 0.94,
+                    amb[:, 1] + diff_sun + diff_fill * 0.97,
+                    amb[:, 2] + diff_sun * 0.94 + diff_fill * 1.04,
+                ],
+                dim=-1,
+            )
+            lin = (albedo * shade_rgb + spec).clamp_min(0.0)
+            out_rgb[hit_idx] = ((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14)).clamp(
+                0.0, 1.0
+            )
+        else:
+            amb = 0.28 + 0.18 * hemi
+            shade = (amb + 0.72 * ndl_sun + 0.22 * ndl_fill).unsqueeze(-1)
+            lin = albedo * shade
+            srgb = (
+                ((lin * (2.51 * lin + 0.03)) / (lin * (2.43 * lin + 0.59) + 0.14))
+                .clamp(0.0, 1.0)
+                .pow(1.0 / 2.2)
+            )
+            out_rgb[hit_idx] = srgb
 
     return (out_rgb.clamp(0.0, 1.0) * 255.0 + 0.5).to(torch.uint8), best_t
+
+
+@torch.no_grad()
+def bake_fixed_views_from_mesh_gpu(
+    verts_m: np.ndarray,
+    tris: np.ndarray,
+    tri_colors_rgb: np.ndarray,
+    cam_positions_m: np.ndarray,
+    cam_quats_wxyz: np.ndarray,
+    cam_far_m: np.ndarray,
+    width: int,
+    height: int,
+    fov_y_deg: float,
+    *,
+    device: str | torch.device = "cuda:0",
+    cast_sun_shadows: bool = False,
+) -> torch.Tensor:
+    """Directly ray-traces exact 1:1 native-resolution `[C, H, W, 4]` FP16 RGB-D backgrounds for fixed OpenGL cameras."""
+    import math
+
+    from ..sensors.transforms import quat_rotate_wxyz
+
+    dev = torch.device(device)
+    C = int(len(cam_positions_m))
+    out_rgbd = torch.zeros((C, height, width, 4), dtype=torch.float16, device=dev)
+    far_t = torch.as_tensor(cam_far_m, dtype=torch.float32, device=dev).reshape(C)
+    if verts_m.size == 0 or tris.size == 0:
+        out_rgbd[..., 3] = far_t.view(C, 1, 1).to(torch.float16)
+        return out_rgbd.contiguous()
+
+    v = torch.from_numpy(np.asarray(verts_m, dtype=np.float32)).to(dev)
+    f = torch.from_numpy(np.asarray(tris, dtype=np.int64)).to(dev)
+    v0 = v[f[:, 0]]
+    e1 = v[f[:, 1]] - v0
+    e2 = v[f[:, 2]] - v0
+    nrm = F.normalize(torch.linalg.cross(e1, e2, dim=-1), dim=-1)
+    t_rgb = torch.from_numpy(np.asarray(tri_colors_rgb, dtype=np.float32)).to(dev)
+
+    aspect = float(width) / float(height)
+    tangent = math.tan(math.radians(float(fov_y_deg)) * 0.5)
+    px = torch.arange(width, dtype=torch.float32, device=dev) + 0.5
+    py = torch.arange(height, dtype=torch.float32, device=dev) + 0.5
+    gy, gx = torch.meshgrid(py, px, indexing="ij")
+    lx = (2.0 * gx / float(width) - 1.0) * aspect * tangent
+    ly = (1.0 - 2.0 * gy / float(height)) * tangent
+    lz = torch.full_like(lx, -1.0)
+    local_dirs = F.normalize(torch.stack([lx, ly, lz], dim=-1), dim=-1).reshape(-1, 3)
+    fwd_cos = (-local_dirs[:, 2]).clamp_min(1e-6)
+    M = local_dirs.shape[0]
+
+    for ci in range(C):
+        pos = torch.as_tensor(cam_positions_m[ci], dtype=torch.float32, device=dev).view(1, 3).expand(M, 3)
+        q = torch.as_tensor(cam_quats_wxyz[ci], dtype=torch.float32, device=dev).view(1, 4)
+        q = F.normalize(q, dim=-1).expand(M, 4)
+        dirs = quat_rotate_wxyz(q, local_dirs)
+        far_c = float(far_t[ci].item())
+        max_dist = far_c / fwd_cos
+        rgb_u8, dist_m = _raycast_mesh_gpu(
+            pos,
+            dirs,
+            v0,
+            e1,
+            e2,
+            nrm,
+            t_rgb,
+            sky_dist_m=max_dist,
+            cast_sun_shadows=cast_sun_shadows,
+            unisim_shading=True,
+            t_min_m=1e-4,
+        )
+        planar_d = (dist_m * fwd_cos).clamp(0.0, far_c)
+        out_rgbd[ci, :, :, :3] = (rgb_u8.float() * (1.0 / 255.0)).reshape(height, width, 3).to(torch.float16)
+        out_rgbd[ci, :, :, 3] = planar_d.reshape(height, width).to(torch.float16)
+
+    return out_rgbd.contiguous()
 
 
 @torch.no_grad()
@@ -312,6 +429,7 @@ def bake_capsule_from_mesh_gpu(
     device: str | torch.device = "cuda:0",
     cast_sun_shadows: bool = True,
     compute_esdf: bool = True,
+    unisim_shading: bool = False,
 ) -> Path:
     """Bakes a UniRaster Scene Capsule (`.npz`) from a static triangle mesh on any CUDA GPU."""
     dev = torch.device(device)
@@ -351,7 +469,15 @@ def bake_capsule_from_mesh_gpu(
     for pi in range(P):
         orig = torch.from_numpy(p_pos[pi]).to(dev).view(1, 3).expand(M, 3)
         rgb_u8, dist_m = _raycast_mesh_gpu(
-            orig, flat_dirs, v0, e1, e2, nrm, t_rgb, cast_sun_shadows=cast_sun_shadows
+            orig,
+            flat_dirs,
+            v0,
+            e1,
+            e2,
+            nrm,
+            t_rgb,
+            cast_sun_shadows=cast_sun_shadows,
+            unisim_shading=unisim_shading,
         )
         probes_rgb[pi] = rgb_u8.reshape(6, face_res, face_res, 3).cpu().numpy()
         probes_rad_cm[pi] = (dist_m.reshape(6, face_res, face_res) * 100.0).cpu().numpy()
