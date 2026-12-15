@@ -21,6 +21,7 @@ UniRaster implements UniSim's `BatchRenderer` contract: from one canonical visua
 - 🌍 **One scene, every world** — a single read-only Scene Capsule is shared across all environments.
 - ⚡ **Device-only hot path** — persistent `(num_envs, num_cameras, H, W, 4)` FP16 RGB-D on the caller's stream, with no host readback.
 - 🤖 **Flexible scenes** — planes, spheres, boxes, cylinders, capsules, ellipsoids, and triangle meshes; fixed or body-mounted cameras and multi-agent occlusion.
+- **Optional OptiX backend** — ray-traced RGB-D through `warp-optix` on Python 3.12+, using the same backend-neutral scene, pose, camera, and output contract as SplitSpace.
 
 ## 📦 Installation
 
@@ -66,6 +67,10 @@ rgbd = result.rgbd  # [64, 1, 128, 128, 4]: RGB in [0, 1], channel 3 is z-depth 
 ```
 
 `result.rgbd` is reused on the next call with the same row count; copy it to keep frames across calls. [`scripts/examples/unisim_mjwarp_render_smoke.py`](scripts/examples/unisim_mjwarp_render_smoke.py) is a complete example. `unisim.create_batch_renderer("uniraster", ...)` dispatches to the same renderer, and `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION` is the UniSim perception contract version this package is built against. A caller that brings its own poses keeps the lower-level lifecycle `materialize` → `bind_pose_layout` → `update_pose_tensor` → `render_tensor`; a fixed camera belongs to its environment frame and follows `env_origins`. The impact assessment of the co-design on this repository is in [docs/perception-codesign.md](docs/perception-codesign.md).
+
+For the OptiX backend, install `uniraster[optix]` on Python 3.12+ with a compatible NVIDIA OptiX driver and pass `backend="optix"` to the same factory. It supports the same geometry and tensor lifecycle, without importing or accessing simulator-private model/data. The backend currently does not support transparency, camera filters, or CUDA graph capture; bounded geometry must remain in its environment cell.
+
+![SpatialRT and OptiX RGB-D comparison](docs/images/optix-splitspace-rgbd.png)
 
 ## 🛠️ Development
 

@@ -31,6 +31,16 @@ Inside an existing virtual environment, `python -m pip install uniraster` remain
 uv pip install "uniraster[mujoco,media]"
 ```
 
+The optional OptiX backend has a separate runtime contract:
+
+```bash
+uv pip install "uniraster[optix]"  # Python 3.12+
+```
+
+It installs `warp-optix==0.4.0` and requires a compatible NVIDIA GPU and OptiX driver on Linux x86-64/aarch64 or Windows x64. UniRaster and these runtime dependencies install from prebuilt wheels; no local C++ compiler, CUDA Toolkit, or OptiX SDK is required. The first render still performs OptiX device JIT compilation and caches the result. OptiX is not available on macOS or Python 3.11 and cannot be captured into CUDA graphs. The default SplitSpace installation remains RT-core independent.
+
+For an installation that rejects any source build, use `uv pip install --only-binary :all: "uniraster[optix]"`.
+
 On Linux x86_64 (NVIDIA `sm_80`–`sm_120`, with PTX forward compatibility) and macOS on Apple Silicon, PyPI ships precompiled wheels that work out of the box without `nvcc` or Xcode Command Line Tools. On other platforms, or when `force_recompile=True`, UniRaster compiles an architecture-exact binary (`-O3 --use_fast_math -arch=sm_XX`) from the bundled sources on first GPU launch and caches it in `$UNIRASTER_CACHE_DIR`.
 
 Verify your installation and the precompiled (or JIT-compiled) `SplitSpace` library for your active GPU:

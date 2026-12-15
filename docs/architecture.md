@@ -51,6 +51,32 @@ The UniSim adapter currently supports CUDA, a shared vertical FOV across each bo
 camera set, and no transparency or camera filters. Unsupported features fail closed
 through the declared `RendererCapabilities`.
 
+## Optional OptiX batch renderer
+
+`uniraster.create_batch_renderer(backend="optix")` selects an independent ray-traced
+implementation of the same UniSim `BatchRenderer` contract. Following
+[UniSim issue #632](https://github.com/unilabsim/unisim/issues/632), it consumes only
+`RenderSceneDescription`, `CameraSpec`, and `PoseTensorView`: no MuJoCo/MJWarp model,
+data, XML, or backend-specific scene projection crosses the plugin boundary.
+
+The cold path builds one compacted triangle GAS per unique mesh and one shared AABB GAS
+for analytic primitives. Every frame updates environment-local geom and camera poses,
+writes one instance record per non-plane geom and world, and refits the shared top-level
+IAS. Infinite planes are intersected analytically. A single OptiX megakernel generates
+pinhole rays, finds the closest hit, applies direct lighting, and writes persistent FP16
+RGB-D Torch buffers on the caller's stream. OptiX does not support transparency, camera
+filters, or CUDA graph capture; bounded geometry that leaves its environment cell is
+hidden to prevent cross-world hits.
+
+![SpatialRT and OptiX RGB-D comparison](images/optix-splitspace-rgbd.png)
+
+The reproducible visual and throughput comparison lives in
+[`scripts/benchmarks/compare_optix_splitspace.py`](../scripts/benchmarks/compare_optix_splitspace.py).
+The figure below is one RTX 4090 result at 128 × 128 with one camera, not a universal
+performance guarantee.
+
+![SpatialRT and OptiX throughput comparison](images/optix-splitspace-throughput.png)
+
 ## Code layout
 
 ```text
@@ -65,7 +91,9 @@ UniRaster/
 │   │   ├── gbuffer.py     # CUDA G-buffer compositor
 │   │   └── metal.py       # native Metal implementations
 │   ├── ops/               # native compiler/loader and ESDFCollider
-│   ├── batch_render.py    # UniSim BatchRenderer lifecycle and persistent outputs
+│   ├── batch_render.py    # backend selection and SplitSpace BatchRenderer lifecycle
+│   ├── optix_render.py    # OptiX BatchRenderer lifecycle and device resources
+│   ├── optix_kernels.py   # OptiX/Warp scene updates, intersection, and RGB-D kernels
 │   ├── _scene.py          # cold-path UniSim scene-to-mesh conversion
 │   ├── baker/             # capsule bakers: meshes on any CUDA GPU
 │   ├── world/             # SceneCapsule loader and checks, WorldMutator
