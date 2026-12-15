@@ -353,3 +353,74 @@ def test_image_follows_the_opengl_camera_frame_for_every_orientation() -> None:
             pixels.mean(axis=0), center, atol=1.0, err_msg=f"{name}: the tile is not where the camera puts it"
         )
         assert abs(turned) < 4.0, f"{name}: the image is turned by {turned:.1f} degrees"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.parametrize(
+    "size, expected_near_pixels",
+    [
+        (8, 4),
+        (16, 12),
+        (32, 52),
+        (64, 188),
+        (128, 732),
+    ],
+)
+@pytest.mark.parametrize("mounted_camera", [False, True])
+def test_dynamic_sphere_poles_and_shared_edges_are_watertight(
+    size: int, expected_near_pixels: int, mounted_camera: bool
+) -> None:
+    """Regression test for issue #13: shared edges near sphere poles must never leak backfaces or background."""
+    if mounted_camera:
+        scene = RenderSceneDescription(
+            body_names=("cam_rig", "base"),
+            geom_types=(GeomType.PLANE, GeomType.SPHERE),
+            geom_sizes=np.array([[0.0, 0.0, 0.1], [0.1, 0.1, 0.1]], dtype=np.float64),
+            geom_local_pos=np.zeros((2, 3), dtype=np.float64),
+            geom_local_quat=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (2, 1)),
+            geom_body_ids=np.array([-1, 1], dtype=np.intp),
+            geom_colors=np.array([[0.5, 0.5, 0.5, 1.0], [0.8, 0.3, 0.2, 1.0]], dtype=np.float32),
+        )
+        camera = _camera(
+            name="top",
+            width=size,
+            height=size,
+            fov_y=45.0,
+            mount_body="cam_rig",
+            offset_pos=[0.0, 0.0, 0.0],
+        )
+        pos = torch.tensor([[[0.0, 0.0, 2.0], [0.0, 0.0, 1.0]]], dtype=torch.float32, device="cuda")
+        quat = torch.tensor(
+            [[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]], dtype=torch.float32, device="cuda"
+        )
+    else:
+        scene = RenderSceneDescription(
+            body_names=("base",),
+            geom_types=(GeomType.PLANE, GeomType.SPHERE),
+            geom_sizes=np.array([[0.0, 0.0, 0.1], [0.1, 0.1, 0.1]], dtype=np.float64),
+            geom_local_pos=np.zeros((2, 3), dtype=np.float64),
+            geom_local_quat=np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (2, 1)),
+            geom_body_ids=np.array([-1, 0], dtype=np.intp),
+            geom_colors=np.array([[0.5, 0.5, 0.5, 1.0], [0.8, 0.3, 0.2, 1.0]], dtype=np.float32),
+        )
+        camera = _camera(name="top", width=size, height=size, fov_y=45.0, offset_pos=[0.0, 0.0, 2.0])
+        pos = torch.tensor([[[0.0, 0.0, 1.0]]], dtype=torch.float32, device="cuda")
+        quat = torch.tensor([[[1.0, 0.0, 0.0, 0.0]]], dtype=torch.float32, device="cuda")
+
+    renderer = uniraster.create_batch_renderer(
+        num_envs=1, num_cameras=1, width=size, height=size, face_res=64
+    )
+    renderer.materialize(scene)
+    renderer.bind_pose_layout(scene.body_names)
+    renderer.bind_cameras((camera,))
+    renderer.update_pose_tensor(unisim.PoseTensorView(scene.body_names, pos, quat))
+    origins = torch.zeros((1, 3), dtype=torch.float32, device="cuda")
+    depth = renderer.render_tensor(origins, None).rgbd[0, 0, :, :, 3].float().cpu()
+    renderer.close()
+
+    sphere_front = (depth >= 0.90) & (depth <= 0.99)
+    sphere_back = (depth >= 1.00) & (depth < 1.50)
+    background = depth >= 1.95
+    assert int(sphere_back.sum().item()) == 0, f"leaked back-facing sphere depth: {depth[sphere_back]}"
+    assert int(sphere_front.sum().item()) == expected_near_pixels
+    assert bool((sphere_front | background).all().item())

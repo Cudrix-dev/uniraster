@@ -2347,8 +2347,8 @@ __global__ void k_project_shade_and_bin_triangles_v4(
 }
 
 struct __align__(16) SharedTriV4 {
-    float e0_a, e0_b, e0_c, mat;
-    float e1_a, e1_b, e1_c, valid;
+    float e0_a, e0_b, cx, mat;
+    float e1_a, e1_b, cy, valid;
     float iz2, diz0, diz1, r2;
     float dr0, dr1, g2, dg0;
     float dg1, b2, db0, db1;
@@ -2428,13 +2428,13 @@ __device__ __forceinline__ void load_shared_tri_v4(
         area = -area;
     }
     if (area > 1e-6f) {
-        float inv_a = 1.0f / area;
+        float inv_a = __frcp_rn(area);
         st.e0_a = (b.sy - c.sy) * inv_a;
         st.e0_b = (c.sx - b.sx) * inv_a;
-        st.e0_c = (b.sx * c.sy - c.sx * b.sy) * inv_a;
+        st.cx = c.sx;
         st.e1_a = (c.sy - a.sy) * inv_a;
         st.e1_b = (a.sx - c.sx) * inv_a;
-        st.e1_c = (c.sx * a.sy - a.sx * c.sy) * inv_a;
+        st.cy = c.sy;
         st.iz2 = c.inv_z; st.diz0 = a.inv_z - c.inv_z; st.diz1 = b.inv_z - c.inv_z;
         st.r2 = c.r; st.dr0 = a.r - c.r; st.dr1 = b.r - c.r;
         st.g2 = c.g; st.dg0 = a.g - c.g; st.dg1 = b.g - c.g;
@@ -2444,6 +2444,30 @@ __device__ __forceinline__ void load_shared_tri_v4(
     } else {
         st.valid = -1.0f;
     }
+}
+
+__device__ __forceinline__ bool raster_test_shared_tri_v4(
+    const SharedTriV4& t,
+    float sample_x,
+    float sample_y,
+    float best_inv_z,
+    float& out_w0,
+    float& out_w1,
+    float& out_iz
+) {
+    if (t.valid < 0.0f) return false;
+    float dx = sample_x - t.cx;
+    float dy = sample_y - t.cy;
+    float w0 = __fadd_rn(__fmul_rn(t.e0_a, dx), __fmul_rn(t.e0_b, dy));
+    if (w0 < -2e-6f) return false;
+    float w1 = __fadd_rn(__fmul_rn(t.e1_a, dx), __fmul_rn(t.e1_b, dy));
+    if (w1 < -2e-6f || (w0 + w1) > 1.000002f) return false;
+    float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
+    if (!(iz > best_inv_z && iz > 1e-6f)) return false;
+    out_w0 = w0;
+    out_w1 = w1;
+    out_iz = iz;
+    return true;
 }
 
 // Ultra-lean L2-cached rasterizer for fixed-camera multi-env batches:
@@ -2523,20 +2547,13 @@ __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
                 #pragma unroll 4
                 for (int k = 0; k < chunk; ++k) {
                     const SharedTriV4& t = s_tris[k];
-                    if (t.valid < 0.0f) continue;
-                    float w0 = fmaf(t.e0_a, sample_x, fmaf(t.e0_b, sample_y, t.e0_c));
-                    if (w0 >= -1e-6f) {
-                        float w1 = fmaf(t.e1_a, sample_x, fmaf(t.e1_b, sample_y, t.e1_c));
-                        if (w1 >= -1e-6f && (w0 + w1) <= 1.000001f) {
-                            float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
-                            if (iz > best_inv_z && iz > 1e-6f) {
-                                best_inv_z = iz;
-                                best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
-                                best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
-                                best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
-                                if (HAS_TABLETOP) best_mat = t.mat;
-                            }
-                        }
+                    float w0, w1, iz;
+                    if (raster_test_shared_tri_v4(t, sample_x, sample_y, best_inv_z, w0, w1, iz)) {
+                        best_inv_z = iz;
+                        best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                        best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                        best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
+                        if (HAS_TABLETOP) best_mat = t.mat;
                     }
                 }
             }
@@ -2759,20 +2776,13 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                             #pragma unroll 4
                             for (int k = 0; k < chunk; ++k) {
                                 const SharedTriV4& t = s_tris[k];
-                                if (t.valid < 0.0f) continue;
-                                float w0 = fmaf(t.e0_a, sample_x, fmaf(t.e0_b, sample_y, t.e0_c));
-                                if (w0 >= -1e-6f) {
-                                    float w1 = fmaf(t.e1_a, sample_x, fmaf(t.e1_b, sample_y, t.e1_c));
-                                    if (w1 >= -1e-6f && (w0 + w1) <= 1.000001f) {
-                                        float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
-                                        if (iz > best_inv_z && iz > 1e-6f) {
-                                            best_inv_z = iz;
-                                            best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
-                                            best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
-                                            best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
-                                            if (HAS_TABLETOP) best_mat = t.mat;
-                                        }
-                                    }
+                                float w0, w1, iz;
+                                if (raster_test_shared_tri_v4(t, sample_x, sample_y, best_inv_z, w0, w1, iz)) {
+                                    best_inv_z = iz;
+                                    best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                                    best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                                    best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
+                                    if (HAS_TABLETOP) best_mat = t.mat;
                                 }
                             }
                         }
@@ -2949,21 +2959,14 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                             #pragma unroll 4
                             for (int k = 0; k < chunk; ++k) {
                                 const SharedTriV4& t = s_tris[k];
-                                if (t.valid < 0.0f) continue;
-                                float w0 = fmaf(t.e0_a, sample_x, fmaf(t.e0_b, sample_y, t.e0_c));
-                                if (w0 >= -1e-6f) {
-                                    float w1 = fmaf(t.e1_a, sample_x, fmaf(t.e1_b, sample_y, t.e1_c));
-                                    if (w1 >= -1e-6f && (w0 + w1) <= 1.000001f) {
-                                        float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
-                                        if (iz > best_inv_z && iz > 1e-6f) {
-                                            best_inv_z = iz;
-                                            best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
-                                            best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
-                                            best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
-                                            if (HAS_TABLETOP) best_mat = t.mat;
-                                            dyn_hit = true;
-                                        }
-                                    }
+                                float w0, w1, iz;
+                                if (raster_test_shared_tri_v4(t, sample_x, sample_y, best_inv_z, w0, w1, iz)) {
+                                    best_inv_z = iz;
+                                    best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                                    best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                                    best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
+                                    if (HAS_TABLETOP) best_mat = t.mat;
+                                    dyn_hit = true;
                                 }
                             }
                         }
