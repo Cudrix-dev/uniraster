@@ -156,3 +156,112 @@ UNIRASTER_API int uniraster_cuda_apply_sensor_dr_batch(
     int N_cams, int W, int H, int enable_photo, int enable_depth, int need_halo,
     int cam_offset, uint64_t rng_seed, uint32_t frame_idx, void* stream_ptr
 );
+
+// Hardware 3D Layered Cubemap Texture Bundle (2D block-linear RGBA8 RGB + FP16 radial meters).
+UNIRASTER_API int uniraster_cuda_create_probe_cubemaps(
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    int P,
+    int S,
+    void** out_handle
+);
+
+UNIRASTER_API int uniraster_cuda_destroy_probe_cubemaps(void* handle);
+
+// Mode B v4: Hardware Cubemap TMU + Zero-Parallax 1-Tap Fast Path + Adaptive Multi-Probe Early-Exit
+// + Pre-Normalized SharedTriV4 + 1D Flattened Launch (>65,535 cams) + Dynamic uint16 tile_lists
+// + 64-bit Vectorized FP16 RGB-D Store.
+UNIRASTER_API int uniraster_cuda_render_lightfield_v4_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    unsigned long long rgb_texture,
+    const void* cubemap_handle,
+    const float* poses,
+    const float* cam_deg,
+    const float* cam_intrinsics_dr,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    UniRasterCam* cam_scratch,
+    UniRasterProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_idx_u16,
+    int has_tabletop,
+    float fov_deg,
+    float exp_scale,
+    float max_depth_m,
+    int shadow_mode,
+    int mode,
+    int cams_per_world,
+    void* stream_ptr
+);
+
+// Fused UniSim Batch-Renderer Entrypoint: converts RH body poses + fixed/mounted OpenGL cameras
+// directly into UniRasterCam + LH poses on GPU (eliminating ~25 PyTorch eager launches + far clamp pass),
+// then executes the v4 Light-Field + Dynamic Mesh rasterizer in a single stream sequence.
+// When fixed_bg_rgbd_f16 != nullptr and all_cameras_fixed != 0, fixed cameras read their exact
+// pre-synthesized L2-resident FP16 RGB-D tile cache directly with zero per-frame cubemap math.
+UNIRASTER_API int uniraster_cuda_render_batch_fused(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    unsigned long long rgb_texture,
+    const void* cubemap_handle,
+    const void* fixed_bg_rgbd_f16,
+    const float* body_pos_w,
+    const float* body_quat_w,
+    const float* env_origins,
+    const int* cam_body_ids,
+    const float* cam_off_pos,
+    const float* cam_off_quat,
+    const float* cam_far_m,
+    UniRasterCam* cam_scratch,
+    float* packed_poses_scratch,
+    UniRasterProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int env_start,
+    int env_count,
+    int total_envs,
+    int num_bodies,
+    int num_cameras,
+    int all_cameras_fixed,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_idx_u16,
+    int has_tabletop,
+    float fov_deg,
+    float exp_scale,
+    int shadow_mode,
+    int mode,
+    void* stream_ptr
+);

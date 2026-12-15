@@ -60,12 +60,15 @@ __device__ __forceinline__ float3 uniraster_quat_rotate(float4 q, float3 v) {
     return f3_add(v, f3_add(f3_mul(tt, q.w), f3_cross(qv, tt)));
 }
 
-__device__ __forceinline__ float aces_tonemap_srgb(float x, float exp_scale) {
+__device__ __forceinline__ float aces_tonemap_linear(float x, float exp_scale) {
     x = fmaxf(x * exp_scale, 0.0f);
     float num = x * (2.51f * x + 0.03f);
     float den = x * (2.43f * x + 0.59f) + 0.14f;
-    float lin = fminf(fmaxf(num / den, 0.0f), 1.0f);
-    return powf(lin, 1.0f / 2.2f);
+    return fminf(fmaxf(num / den, 0.0f), 1.0f);
+}
+
+__device__ __forceinline__ float aces_tonemap_srgb(float x, float exp_scale) {
+    return powf(aces_tonemap_linear(x, exp_scale), 1.0f / 2.2f);
 }
 
 __global__ void k_build_cameras(
@@ -121,6 +124,7 @@ __global__ void k_build_cameras(
     out_cams[i] = oc;
 }
 
+template <bool UNISIM_SHADING = false>
 __device__ __forceinline__ UniRasterProjVert project_and_shade_vertex(
     const float* __restrict__ v_pos,
     const float* __restrict__ v_nrm,
@@ -207,14 +211,18 @@ __device__ __forceinline__ UniRasterProjVert project_and_shade_vertex(
         return pv;
     }
 
-    float3 l_sun = f3_norm(make_float3(-0.48f, -0.36f, 0.80f));
+    float3 l_sun = UNISIM_SHADING
+        ? f3_norm(make_float3(-0.48f, 0.36f, 0.80f))
+        : f3_norm(make_float3(-0.48f, -0.36f, 0.80f));
     float exp_eff = exp_scale;
     if (world_light_dr != nullptr) {
         const float* wl = world_light_dr + size_t(world_i) * 4;
         l_sun = f3_norm(make_float3(wl[0], wl[1], wl[2]));
         exp_eff *= wl[3];
     }
-    float3 l_fill = f3_norm(make_float3(0.42f, 0.55f, 0.72f));
+    float3 l_fill = UNISIM_SHADING
+        ? f3_norm(make_float3(0.42f, -0.55f, 0.72f))
+        : f3_norm(make_float3(0.42f, 0.55f, 0.72f));
 
     float ndl1 = fmaxf(f3_dot(wn, l_sun), 0.0f);
     float ndl2 = fmaxf(f3_dot(wn, l_fill), 0.0f);
@@ -229,16 +237,27 @@ __device__ __forceinline__ UniRasterProjVert project_and_shade_vertex(
     float diff2 = 0.28f * ndl2;
 
     float3 h1 = f3_norm(f3_add(l_sun, v_dir));
-    float spec_pow = fmaxf(8.0f, 96.0f * (1.0f - rough));
-    float spec = (0.06f + 0.12f * (1.0f - rough)) * powf(fmaxf(f3_dot(wn, h1), 0.0f), spec_pow);
+    float spec;
+    if (UNISIM_SHADING) {
+        spec = 0.12f * powf(fmaxf(f3_dot(wn, h1), 0.0f), 48.0f);
+    } else {
+        float spec_pow = fmaxf(8.0f, 96.0f * (1.0f - rough));
+        spec = (0.06f + 0.12f * (1.0f - rough)) * powf(fmaxf(f3_dot(wn, h1), 0.0f), spec_pow);
+    }
 
     float lin_r = base_c.x * (amb.x + diff1 * 1.04f + diff2 * 0.94f) + spec;
     float lin_g = base_c.y * (amb.y + diff1 * 1.00f + diff2 * 0.97f) + spec;
     float lin_b = base_c.z * (amb.z + diff1 * 0.94f + diff2 * 1.04f) + spec;
 
-    pv.r = aces_tonemap_srgb(lin_r, exp_eff);
-    pv.g = aces_tonemap_srgb(lin_g, exp_eff);
-    pv.b = aces_tonemap_srgb(lin_b, exp_eff);
+    if (UNISIM_SHADING) {
+        pv.r = aces_tonemap_linear(lin_r, exp_eff);
+        pv.g = aces_tonemap_linear(lin_g, exp_eff);
+        pv.b = aces_tonemap_linear(lin_b, exp_eff);
+    } else {
+        pv.r = aces_tonemap_srgb(lin_r, exp_eff);
+        pv.g = aces_tonemap_srgb(lin_g, exp_eff);
+        pv.b = aces_tonemap_srgb(lin_b, exp_eff);
+    }
     pv.pad = 0.0f;
     return pv;
 }
@@ -1850,4 +1869,1489 @@ UNIRASTER_API int uniraster_cuda_apply_sensor_dr_batch(
         );
     }
     return int(cudaGetLastError());
+}
+
+// ============================================================================
+// SplitSpace CUDA v4 High-Throughput Engine
+//   - Unified RGBA16F 3D Layered Hardware Cubemap (1 TMU fetch = RGB + Depth)
+//   - Fixed-Camera L2-Resident Pre-Synthesized Background Tile Fast Path
+//   - Zero-Parallax 1-Tap TMU + Foreground-First Early-Z + Adaptive Multi-Probe
+//   - Pre-Normalized SharedTriV4 (Zero Per-Pixel Divisions + Early 1/z)
+//   - Compile-Time <HAS_TABLETOP> Specialization + Flat 1D Vertex/Bin Grids
+//   - Dynamic uint16/int32 tile_lists + 1D Flattened Launch (>65,535 Cams)
+//   - Fused Single-Kernel RH Camera & Body Pose Preparation + 64-bit uint2 Store
+// ============================================================================
+
+struct UniRasterProbeCubemaps {
+    cudaArray_t rgbd_arr;
+    cudaTextureObject_t rgbd_lin_tex;
+    cudaTextureObject_t rgbd_nn_tex;
+    int P;
+    int S;
+};
+
+__global__ void k_pack_probe_cubemap_faces(
+    const uint8_t* __restrict__ probes_rgb,     // [P, 6, S, S, 3]
+    const float* __restrict__ probes_rad_cm,    // [P, 6, S, S]
+    ushort4* __restrict__ out_rgbd_f16,         // [P*6, S, S] packed RGBA16F (r, g, b, rad_m)
+    int P,
+    int S
+) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = size_t(P) * 6 * S * S;
+    if (idx >= total) return;
+
+    size_t face_px = size_t(S) * S;
+    int slice = int(idx / face_px);
+    size_t rem = idx - size_t(slice) * face_px;
+    int p_idx = slice / 6;
+    int gl_face = slice - p_idx * 6;
+    // Exact axis mapping: OpenGL/CUDA cubemap lookup with (d.y, d.z, d.x) maps
+    // gl_face [0:+X, 1:-X, 2:+Y, 3:-Y, 4:+Z, 5:-Z] -> SpatialRT face [2, 3, 4, 5, 0, 1].
+    const int gl_to_srt[6] = {2, 3, 4, 5, 0, 1};
+    int srt_face = gl_to_srt[gl_face];
+
+    size_t src_px = (size_t(p_idx) * 6 + srt_face) * face_px + rem;
+    const float inv255 = 1.0f / 255.0f;
+    __half hr = __float2half(float(probes_rgb[src_px * 3 + 0]) * inv255);
+    __half hg = __float2half(float(probes_rgb[src_px * 3 + 1]) * inv255);
+    __half hb = __float2half(float(probes_rgb[src_px * 3 + 2]) * inv255);
+    __half hd = __float2half(fminf(fmaxf(probes_rad_cm[src_px] * 0.01f, 0.0f), 65000.0f));
+    out_rgbd_f16[idx] = make_ushort4(
+        __half_as_ushort(hr),
+        __half_as_ushort(hg),
+        __half_as_ushort(hb),
+        __half_as_ushort(hd)
+    );
+}
+
+UNIRASTER_API int uniraster_cuda_create_probe_cubemaps(
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    int P,
+    int S,
+    void** out_handle
+) {
+    if (!out_handle) return int(cudaErrorInvalidValue);
+    *out_handle = nullptr;
+    if (P <= 0 || S <= 0 || P * 6 > 2048 || S > 16384) {
+        return int(cudaSuccess);
+    }
+
+    size_t total_px = size_t(P) * 6 * S * S;
+    ushort4* stage_rgbd = nullptr;
+    cudaError_t err = cudaMalloc(&stage_rgbd, total_px * sizeof(ushort4));
+    if (err != cudaSuccess) return int(err);
+
+    int blocks = int((total_px + 255) / 256);
+    k_pack_probe_cubemap_faces<<<blocks, 256>>>(probes_rgb, probes_rad_cm, stage_rgbd, P, S);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        cudaFree(stage_rgbd);
+        return int(err);
+    }
+
+    cudaExtent ext = make_cudaExtent(size_t(S), size_t(S), size_t(P) * 6);
+    cudaChannelFormatDesc rgbd_desc = cudaCreateChannelDesc(16, 16, 16, 16, cudaChannelFormatKindFloat);
+
+    cudaArray_t rgbd_arr = nullptr;
+    err = cudaMalloc3DArray(&rgbd_arr, &rgbd_desc, ext, cudaArrayCubemap | cudaArrayLayered);
+    if (err != cudaSuccess) {
+        cudaFree(stage_rgbd);
+        return int(err);
+    }
+
+    cudaMemcpy3DParms cp = {};
+    cp.srcPtr = make_cudaPitchedPtr(stage_rgbd, size_t(S) * sizeof(ushort4), size_t(S), size_t(S));
+    cp.dstArray = rgbd_arr;
+    cp.extent = ext;
+    cp.kind = cudaMemcpyDeviceToDevice;
+    err = cudaMemcpy3D(&cp);
+    cudaFree(stage_rgbd);
+    if (err != cudaSuccess) {
+        cudaFreeArray(rgbd_arr);
+        return int(err);
+    }
+
+    cudaResourceDesc res = {};
+    res.resType = cudaResourceTypeArray;
+    res.res.array.array = rgbd_arr;
+
+    cudaTextureDesc td_lin = {};
+    td_lin.addressMode[0] = cudaAddressModeClamp;
+    td_lin.addressMode[1] = cudaAddressModeClamp;
+    td_lin.addressMode[2] = cudaAddressModeClamp;
+    td_lin.filterMode = cudaFilterModeLinear;
+    td_lin.readMode = cudaReadModeElementType;
+    td_lin.normalizedCoords = 1;
+    td_lin.seamlessCubemap = 1;
+
+    cudaTextureObject_t rgbd_lin_tex = 0;
+    err = cudaCreateTextureObject(&rgbd_lin_tex, &res, &td_lin, nullptr);
+    if (err != cudaSuccess) {
+        cudaFreeArray(rgbd_arr);
+        return int(err);
+    }
+
+    cudaTextureDesc td_nn = td_lin;
+    td_nn.filterMode = cudaFilterModePoint;
+    td_nn.seamlessCubemap = 0;
+
+    cudaTextureObject_t rgbd_nn_tex = 0;
+    err = cudaCreateTextureObject(&rgbd_nn_tex, &res, &td_nn, nullptr);
+    if (err != cudaSuccess) {
+        cudaDestroyTextureObject(rgbd_lin_tex);
+        cudaFreeArray(rgbd_arr);
+        return int(err);
+    }
+
+    UniRasterProbeCubemaps* h = new UniRasterProbeCubemaps();
+    h->rgbd_arr = rgbd_arr;
+    h->rgbd_lin_tex = rgbd_lin_tex;
+    h->rgbd_nn_tex = rgbd_nn_tex;
+    h->P = P;
+    h->S = S;
+    *out_handle = h;
+    return int(cudaSuccess);
+}
+
+UNIRASTER_API int uniraster_cuda_destroy_probe_cubemaps(void* handle) {
+    if (!handle) return int(cudaSuccess);
+    UniRasterProbeCubemaps* h = reinterpret_cast<UniRasterProbeCubemaps*>(handle);
+    if (h->rgbd_nn_tex) cudaDestroyTextureObject(h->rgbd_nn_tex);
+    if (h->rgbd_lin_tex) cudaDestroyTextureObject(h->rgbd_lin_tex);
+    if (h->rgbd_arr) cudaFreeArray(h->rgbd_arr);
+    delete h;
+    (void)cudaGetLastError();
+    return int(cudaSuccess);
+}
+
+__device__ __forceinline__ float4 ur_quat_norm_wxyz(float4 q) {
+    float inv = rsqrtf(fmaxf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w, 1e-16f));
+    return make_float4(q.x * inv, q.y * inv, q.z * inv, q.w * inv);
+}
+
+__device__ __forceinline__ float4 ur_quat_mul_wxyz(float4 a, float4 b) {
+    return make_float4(
+        a.x * b.x - a.y * b.y - a.z * b.z - a.w * b.w,
+        a.x * b.y + a.y * b.x + a.z * b.w - a.w * b.z,
+        a.x * b.z - a.y * b.w + a.z * b.x + a.w * b.y,
+        a.x * b.w + a.y * b.z - a.z * b.y + a.w * b.x
+    );
+}
+
+__device__ __forceinline__ float3 ur_quat_rot_wxyz(float4 q, float3 v) {
+    float3 qv = make_float3(q.y, q.z, q.w);
+    float3 tt = f3_mul(f3_cross(qv, v), 2.0f);
+    return f3_add(v, f3_add(f3_mul(tt, q.x), f3_cross(qv, tt)));
+}
+
+__global__ void k_prepare_batch_state(
+    const float* __restrict__ body_pos_w,      // [total_envs, B, 3] RH meters
+    const float* __restrict__ body_quat_w,     // [total_envs, B, 4] wxyz
+    const float* __restrict__ env_origins,     // [total_envs, 3] RH meters or nullptr
+    const int* __restrict__ cam_body_ids,      // [C]
+    const float* __restrict__ cam_off_pos,     // [C, 3]
+    const float* __restrict__ cam_off_quat,    // [C, 4] wxyz
+    const float* __restrict__ cam_far_m,       // [C]
+    UniRasterCam* __restrict__ out_cams,       // [env_count * C]
+    float* __restrict__ out_packed_poses,      // [env_count, B, 7] or nullptr
+    int env_start,
+    int env_count,
+    int B,
+    int C,
+    int W,
+    int H,
+    float focal
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n_cams = env_count * C;
+    int n_poses = (out_packed_poses != nullptr && body_pos_w != nullptr && body_quat_w != nullptr) ? (env_count * B) : 0;
+
+    if (idx < n_cams) {
+        int e_loc = idx / C;
+        int c_idx = idx - e_loc * C;
+        int e_glb = env_start + e_loc;
+
+        float3 off_p = make_float3(
+            cam_off_pos[c_idx * 3 + 0],
+            cam_off_pos[c_idx * 3 + 1],
+            cam_off_pos[c_idx * 3 + 2]
+        );
+        float4 off_q = ur_quat_norm_wxyz(make_float4(
+            cam_off_quat[c_idx * 4 + 0],
+            cam_off_quat[c_idx * 4 + 1],
+            cam_off_quat[c_idx * 4 + 2],
+            cam_off_quat[c_idx * 4 + 3]
+        ));
+
+        int bid = cam_body_ids[c_idx];
+        float3 pos_loc;
+        float4 cam_q;
+        if (bid < 0) {
+            pos_loc = off_p;
+            cam_q = off_q;
+        } else {
+            size_t b_off = size_t(e_glb) * B + bid;
+            float ox = env_origins ? env_origins[size_t(e_glb) * 3 + 0] : 0.0f;
+            float oy = env_origins ? env_origins[size_t(e_glb) * 3 + 1] : 0.0f;
+            float oz = env_origins ? env_origins[size_t(e_glb) * 3 + 2] : 0.0f;
+            float3 mpos = make_float3(
+                body_pos_w[b_off * 3 + 0] - ox,
+                body_pos_w[b_off * 3 + 1] - oy,
+                body_pos_w[b_off * 3 + 2] - oz
+            );
+            float4 mq = ur_quat_norm_wxyz(make_float4(
+                body_quat_w[b_off * 4 + 0],
+                body_quat_w[b_off * 4 + 1],
+                body_quat_w[b_off * 4 + 2],
+                body_quat_w[b_off * 4 + 3]
+            ));
+            pos_loc = f3_add(mpos, ur_quat_rot_wxyz(mq, off_p));
+            cam_q = ur_quat_norm_wxyz(ur_quat_mul_wxyz(mq, off_q));
+        }
+
+        // OpenGL camera basis (-Z fwd, +X right, +Y up) converted straight to LH cm frame (y -> -y)
+        float3 f_rh = ur_quat_rot_wxyz(cam_q, make_float3(0.0f, 0.0f, -1.0f));
+        float3 r_rh = ur_quat_rot_wxyz(cam_q, make_float3(1.0f, 0.0f, 0.0f));
+        float3 u_rh = ur_quat_rot_wxyz(cam_q, make_float3(0.0f, 1.0f, 0.0f));
+
+        UniRasterCam oc;
+        oc.eye[0] = pos_loc.x * 100.0f;
+        oc.eye[1] = -pos_loc.y * 100.0f;
+        oc.eye[2] = pos_loc.z * 100.0f;
+        oc.cx = 0.5f * float(W);
+
+        oc.fwd[0] = f_rh.x;
+        oc.fwd[1] = -f_rh.y;
+        oc.fwd[2] = f_rh.z;
+        oc.cy = 0.5f * float(H);
+
+        oc.right[0] = r_rh.x;
+        oc.right[1] = -r_rh.y;
+        oc.right[2] = r_rh.z;
+        oc.pad2 = cam_far_m ? cam_far_m[c_idx] : 0.0f;
+
+        oc.up[0] = u_rh.x;
+        oc.up[1] = -u_rh.y;
+        oc.up[2] = u_rh.z;
+        oc.focal = focal;
+
+        oc.bg_idx = 0;
+        oc.world_idx = e_loc;
+        oc.pad3[0] = 0;
+        oc.pad3[1] = 0;
+        out_cams[idx] = oc;
+    }
+
+    if (idx < n_poses) {
+        int e_loc = idx / B;
+        int b_idx = idx - e_loc * B;
+        int e_glb = env_start + e_loc;
+        size_t src = size_t(e_glb) * B + b_idx;
+        float ox = env_origins ? env_origins[size_t(e_glb) * 3 + 0] : 0.0f;
+        float oy = env_origins ? env_origins[size_t(e_glb) * 3 + 1] : 0.0f;
+        float oz = env_origins ? env_origins[size_t(e_glb) * 3 + 2] : 0.0f;
+
+        float4 q = ur_quat_norm_wxyz(make_float4(
+            body_quat_w[src * 4 + 0],
+            body_quat_w[src * 4 + 1],
+            body_quat_w[src * 4 + 2],
+            body_quat_w[src * 4 + 3]
+        ));
+        float* dst = out_packed_poses + size_t(idx) * 7;
+        dst[0] = (body_pos_w[src * 3 + 0] - ox) * 100.0f;
+        dst[1] = -(body_pos_w[src * 3 + 1] - oy) * 100.0f;
+        dst[2] = (body_pos_w[src * 3 + 2] - oz) * 100.0f;
+        dst[3] = -q.y;
+        dst[4] = q.z;
+        dst[5] = -q.w;
+        dst[6] = q.x;
+    }
+}
+
+template <bool UNISIM_SHADING = false>
+__global__ void k_project_and_shade_verts_v4(
+    const float* __restrict__ v_pos,
+    const float* __restrict__ v_nrm,
+    const float* __restrict__ v_col,
+    const int* __restrict__ v_link,
+    const float* __restrict__ poses,
+    const UniRasterCam* __restrict__ cams,
+    UniRasterProjVert* __restrict__ out_pv,
+    int N_cams,
+    int V,
+    int L,
+    int W,
+    int H,
+    float exp_scale,
+    const float* __restrict__ link_mat_dr = nullptr,
+    const float* __restrict__ world_light_dr = nullptr
+) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = size_t(N_cams) * V;
+    if (idx >= total) return;
+    int cam_i = int(idx / size_t(V));
+    int vid = int(idx - size_t(cam_i) * V);
+    const UniRasterCam cam = cams[cam_i];
+    out_pv[idx] = project_and_shade_vertex<UNISIM_SHADING>(
+        v_pos, v_nrm, v_col, v_link, poses, cam, vid, L, W, H, exp_scale, link_mat_dr, world_light_dr
+    );
+}
+
+template <typename TileIdxT>
+__global__ void k_bin_triangles_v4(
+    const int* __restrict__ tris,
+    const UniRasterProjVert* __restrict__ pv_all,
+    int* __restrict__ tile_counts,
+    TileIdxT* __restrict__ tile_lists,
+    int N_cams,
+    int V,
+    int T,
+    int W,
+    int H,
+    int tiles_x,
+    int tiles_y,
+    int max_tile_tris
+) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = size_t(N_cams) * T;
+    if (idx >= total) return;
+    int cam_i = int(idx / size_t(T));
+    int tid = int(idx - size_t(cam_i) * T);
+
+    const UniRasterProjVert* pv = pv_all + size_t(cam_i) * V;
+    UniRasterProjVert v0 = pv[tris[tid * 3 + 0]];
+    UniRasterProjVert v1 = pv[tris[tid * 3 + 1]];
+    UniRasterProjVert v2 = pv[tris[tid * 3 + 2]];
+
+    if (v0.z_cm <= 1.2f || v1.z_cm <= 1.2f || v2.z_cm <= 1.2f) return;
+
+    float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+    if (fabsf(area) < 1e-4f) return;
+
+    float min_x = fminf(v0.sx, fminf(v1.sx, v2.sx));
+    float max_x = fmaxf(v0.sx, fmaxf(v1.sx, v2.sx));
+    float min_y = fminf(v0.sy, fminf(v1.sy, v2.sy));
+    float max_y = fmaxf(v0.sy, fmaxf(v1.sy, v2.sy));
+
+    // Lossless pixel-center (px + 0.5, py + 0.5) tight bounding-box culling
+    int px0 = max(0, int(ceilf(min_x - 0.5005f)));
+    int px1 = min(W - 1, int(floorf(max_x - 0.4995f)));
+    int py0 = max(0, int(ceilf(min_y - 0.5005f)));
+    int py1 = min(H - 1, int(floorf(max_y - 0.4995f)));
+    if (px0 > px1 || py0 > py1) return;
+
+    int tx0 = px0 / UNIRASTER_TILE_SZ;
+    int tx1 = px1 / UNIRASTER_TILE_SZ;
+    int ty0 = py0 / UNIRASTER_TILE_SZ;
+    int ty1 = py1 / UNIRASTER_TILE_SZ;
+
+    int num_tiles = tiles_x * tiles_y;
+    size_t env_tile_base = size_t(cam_i) * num_tiles;
+
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            size_t flat_tile = env_tile_base + ty * tiles_x + tx;
+            int slot = atomicAdd(&tile_counts[flat_tile], 1);
+            if (slot < max_tile_tris) {
+                tile_lists[flat_tile * size_t(max_tile_tris) + slot] = TileIdxT(tid);
+            }
+        }
+    }
+}
+
+template <typename TileIdxT, bool UNISIM_SHADING = false>
+__global__ void k_project_shade_and_bin_triangles_v4(
+    const float* __restrict__ v_pos,
+    const float* __restrict__ v_nrm,
+    const float* __restrict__ v_col,
+    const int* __restrict__ v_link,
+    const int* __restrict__ tris,
+    const float* __restrict__ poses,
+    const UniRasterCam* __restrict__ cams,
+    UniRasterProjVert* __restrict__ out_pv,
+    int* __restrict__ tile_counts,
+    TileIdxT* __restrict__ tile_lists,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int tiles_x,
+    int tiles_y,
+    int max_tile_tris,
+    float exp_scale,
+    const float* __restrict__ link_mat_dr = nullptr,
+    const float* __restrict__ world_light_dr = nullptr
+) {
+    size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = size_t(N_cams) * T;
+    if (idx >= total) return;
+    int cam_i = int(idx / size_t(T));
+    int tid = int(idx - size_t(cam_i) * T);
+
+    const UniRasterCam cam = cams[cam_i];
+    int i0 = tris[tid * 3 + 0];
+    int i1 = tris[tid * 3 + 1];
+    int i2 = tris[tid * 3 + 2];
+    UniRasterProjVert v0 = project_and_shade_vertex<UNISIM_SHADING>(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i0, L, W, H, exp_scale, link_mat_dr, world_light_dr
+    );
+    UniRasterProjVert v1 = project_and_shade_vertex<UNISIM_SHADING>(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i1, L, W, H, exp_scale, link_mat_dr, world_light_dr
+    );
+    UniRasterProjVert v2 = project_and_shade_vertex<UNISIM_SHADING>(
+        v_pos, v_nrm, v_col, v_link, poses, cam, i2, L, W, H, exp_scale, link_mat_dr, world_light_dr
+    );
+
+    if (v0.z_cm <= 1.2f || v1.z_cm <= 1.2f || v2.z_cm <= 1.2f) return;
+
+    float area = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (v1.sy - v0.sy) * (v2.sx - v0.sx);
+    if (fabsf(area) < 1e-4f) return;
+
+    float min_x = fminf(v0.sx, fminf(v1.sx, v2.sx));
+    float max_x = fmaxf(v0.sx, fmaxf(v1.sx, v2.sx));
+    float min_y = fminf(v0.sy, fminf(v1.sy, v2.sy));
+    float max_y = fmaxf(v0.sy, fmaxf(v1.sy, v2.sy));
+
+    int px0 = max(0, int(ceilf(min_x - 0.5005f)));
+    int px1 = min(W - 1, int(floorf(max_x - 0.4995f)));
+    int py0 = max(0, int(ceilf(min_y - 0.5005f)));
+    int py1 = min(H - 1, int(floorf(max_y - 0.4995f)));
+    if (px0 > px1 || py0 > py1) return;
+
+    UniRasterProjVert* pv = out_pv + size_t(cam_i) * V;
+    pv[i0] = v0;
+    pv[i1] = v1;
+    pv[i2] = v2;
+
+    int tx0 = px0 / UNIRASTER_TILE_SZ;
+    int tx1 = px1 / UNIRASTER_TILE_SZ;
+    int ty0 = py0 / UNIRASTER_TILE_SZ;
+    int ty1 = py1 / UNIRASTER_TILE_SZ;
+
+    int num_tiles = tiles_x * tiles_y;
+    size_t env_tile_base = size_t(cam_i) * num_tiles;
+
+    for (int ty = ty0; ty <= ty1; ++ty) {
+        for (int tx = tx0; tx <= tx1; ++tx) {
+            size_t flat_tile = env_tile_base + ty * tiles_x + tx;
+            int slot = atomicAdd(&tile_counts[flat_tile], 1);
+            if (slot < max_tile_tris) {
+                tile_lists[flat_tile * size_t(max_tile_tris) + slot] = TileIdxT(tid);
+            }
+        }
+    }
+}
+
+struct __align__(16) SharedTriV4 {
+    float e0_a, e0_b, e0_c, mat;
+    float e1_a, e1_b, e1_c, valid;
+    float iz2, diz0, diz1, r2;
+    float dr0, dr1, g2, dg0;
+    float dg1, b2, db0, db1;
+};
+
+__device__ __forceinline__ void trace_single_probe_cubemap(
+    cudaTextureObject_t rgbd_lin_tex,
+    cudaTextureObject_t rgbd_nn_tex,
+    int p_idx,
+    float3 P_k,
+    float3 eye,
+    float3 d,
+    float t_seed,
+    float3& out_rgb,
+    float& out_t,
+    float& out_rel_err
+) {
+    float t = fmaxf(1.5f, t_seed);
+    #pragma unroll
+    for (int it = 0; it < 5; ++it) {
+        float3 X = f3_add(eye, f3_mul(d, t));
+        float3 u = f3_sub(X, P_k);
+        float r_lin = texCubemapLayered<float4>(rgbd_lin_tex, u.y, u.z, u.x, p_idx).w * 100.0f;
+        float r_nn = texCubemapLayered<float4>(rgbd_nn_tex, u.y, u.z, u.x, p_idx).w * 100.0f;
+        float r_s = (fabsf(r_lin - r_nn) > 42.5f) ? r_nn : r_lin;
+        float u2 = f3_dot(u, u);
+        float inv_u = rsqrtf(fmaxf(u2, 1e-12f));
+        float3 S_pt = f3_add(P_k, f3_mul(f3_mul(u, inv_u), r_s));
+        float t_next = fmaxf(1.5f, f3_dot(f3_sub(S_pt, eye), d));
+        if ((it == 1 || it == 3) && __all_sync(__activemask(), fabsf(t_next - t) < 0.1f)) {
+            t = t_next;
+            break;
+        }
+        t = t_next;
+    }
+    float3 X_fin = f3_add(eye, f3_mul(d, t));
+    float3 u_fin = f3_sub(X_fin, P_k);
+    float r_act = sqrtf(fmaxf(f3_dot(u_fin, u_fin), 1.0f));
+    float4 fin_lin = texCubemapLayered<float4>(rgbd_lin_tex, u_fin.y, u_fin.z, u_fin.x, p_idx);
+    float4 fin_nn = texCubemapLayered<float4>(rgbd_nn_tex, u_fin.y, u_fin.z, u_fin.x, p_idx);
+    float r_lin = fin_lin.w * 100.0f;
+    float r_nn = fin_nn.w * 100.0f;
+    float r_prb = (fabsf(r_lin - r_nn) > 42.5f) ? r_nn : r_lin;
+    out_rgb = make_float3(fin_lin.x, fin_lin.y, fin_lin.z);
+    out_rel_err = fabsf(r_act - r_prb) / fmaxf(fminf(r_act, r_prb), 40.0f);
+    out_t = t;
+}
+
+__device__ __forceinline__ void store_rgbd_f16_vec64(
+    __half* __restrict__ out_rgbd_f16,
+    size_t out_px,
+    float r,
+    float g,
+    float b,
+    float d_m
+) {
+    __half2 h01 = __halves2half2(__float2half(r), __float2half(g));
+    __half2 h23 = __halves2half2(__float2half(b), __float2half(d_m));
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&h01);
+    packed.y = *reinterpret_cast<const uint32_t*>(&h23);
+    __stcs(reinterpret_cast<uint2*>(out_rgbd_f16) + out_px, packed);
+}
+
+__device__ __forceinline__ void load_shared_tri_v4(
+    const UniRasterProjVert* __restrict__ pv,
+    const int* __restrict__ tris,
+    int tri_id,
+    SharedTriV4& st
+) {
+    UniRasterProjVert a = pv[tris[tri_id * 3 + 0]];
+    UniRasterProjVert b = pv[tris[tri_id * 3 + 1]];
+    UniRasterProjVert c = pv[tris[tri_id * 3 + 2]];
+    float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
+    if (area < 0.0f) {
+        UniRasterProjVert tmp = b; b = c; c = tmp;
+        area = -area;
+    }
+    if (area > 1e-6f) {
+        float inv_a = 1.0f / area;
+        st.e0_a = (b.sy - c.sy) * inv_a;
+        st.e0_b = (c.sx - b.sx) * inv_a;
+        st.e0_c = (b.sx * c.sy - c.sx * b.sy) * inv_a;
+        st.e1_a = (c.sy - a.sy) * inv_a;
+        st.e1_b = (a.sx - c.sx) * inv_a;
+        st.e1_c = (c.sx * a.sy - a.sx * c.sy) * inv_a;
+        st.iz2 = c.inv_z; st.diz0 = a.inv_z - c.inv_z; st.diz1 = b.inv_z - c.inv_z;
+        st.r2 = c.r; st.dr0 = a.r - c.r; st.dr1 = b.r - c.r;
+        st.g2 = c.g; st.dg0 = a.g - c.g; st.dg1 = b.g - c.g;
+        st.b2 = c.b; st.db0 = a.b - c.b; st.db1 = b.b - c.b;
+        st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
+        st.valid = 1.0f;
+    } else {
+        st.valid = -1.0f;
+    }
+}
+
+// Ultra-lean L2-cached rasterizer for fixed-camera multi-env batches:
+//   - count == 0 tiles execute a pure 64-bit L2->DRAM copy (bit-exact background, zero compute).
+//   - count > 0 tiles rasterize SharedTriV4 dynamic foreground and depth-composite against L2 cache.
+template <bool HAS_DYNAMIC, bool HAS_TABLETOP, typename TileIdxT>
+__global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
+    const uint2* __restrict__ fixed_bg_u2,     // [num_cameras, H, W] packed FP16 RGB-D
+    const UniRasterCam* __restrict__ cams,
+    const float* __restrict__ poses,
+    const int* __restrict__ tris,
+    const UniRasterProjVert* __restrict__ pv_all,
+    const int* __restrict__ tile_counts,
+    const TileIdxT* __restrict__ tile_lists,
+    uint2* __restrict__ out_rgbd_u2,
+    int N_cams,
+    int num_cameras,
+    int V,
+    int L,
+    int W,
+    int H,
+    int tiles_x,
+    int tiles_y,
+    int max_tile_tris,
+    int tiles_per_group,
+    int num_groups,
+    const float* __restrict__ world_table_dr = nullptr
+) {
+    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? 32 : 1];
+
+    int cam_i = blockIdx.x / num_groups;
+    int group_i = blockIdx.x - cam_i * num_groups;
+    if (cam_i >= N_cams) return;
+
+    int lin_tid = threadIdx.y * UNIRASTER_TILE_SZ + threadIdx.x;
+    int c_local = (num_cameras > 1) ? (cam_i % num_cameras) : 0;
+    int num_tiles = tiles_x * tiles_y;
+    int group_end = min((group_i + 1) * tiles_per_group, num_tiles);
+    const UniRasterProjVert* pv = HAS_DYNAMIC ? (pv_all + size_t(cam_i) * V) : nullptr;
+    size_t bg_cam_base = size_t(c_local) * H * W;
+    size_t out_cam_base = size_t(cam_i) * H * W;
+
+    for (int tile_idx = group_i * tiles_per_group; tile_idx < group_end; ++tile_idx) {
+        int tx = tile_idx % tiles_x;
+        int ty = tile_idx / tiles_x;
+        int px = tx * UNIRASTER_TILE_SZ + threadIdx.x;
+        int py = ty * UNIRASTER_TILE_SZ + threadIdx.y;
+        bool valid_px = (px < W && py < H);
+
+        size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
+        int count = HAS_DYNAMIC ? min(tile_counts[flat_tile], max_tile_tris) : 0;
+
+        if (!HAS_DYNAMIC || count == 0) {
+            if (valid_px) {
+                size_t px_off = size_t(py) * W + px;
+                __stcs(out_rgbd_u2 + out_cam_base + px_off, __ldg(fixed_bg_u2 + bg_cam_base + px_off));
+            }
+            continue;
+        }
+
+        float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
+        float best_inv_z = 0.0f;
+        float best_mat = 0.0f;
+        float sample_x = float(px) + 0.5f;
+        float sample_y = float(py) + 0.5f;
+
+        for (int base = 0; base < count; base += 32) {
+            int chunk = min(32, count - base);
+            if (lin_tid < chunk) {
+                int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
+                SharedTriV4 st;
+                load_shared_tri_v4(pv, tris, tri_id, st);
+                s_tris[lin_tid] = st;
+            }
+            __syncthreads();
+            if (valid_px) {
+                #pragma unroll 4
+                for (int k = 0; k < chunk; ++k) {
+                    const SharedTriV4& t = s_tris[k];
+                    if (t.valid < 0.0f) continue;
+                    float w0 = fmaf(t.e0_a, sample_x, fmaf(t.e0_b, sample_y, t.e0_c));
+                    if (w0 >= -1e-6f) {
+                        float w1 = fmaf(t.e1_a, sample_x, fmaf(t.e1_b, sample_y, t.e1_c));
+                        if (w1 >= -1e-6f && (w0 + w1) <= 1.000001f) {
+                            float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
+                            if (iz > best_inv_z && iz > 1e-6f) {
+                                best_inv_z = iz;
+                                best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                                best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                                best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
+                                if (HAS_TABLETOP) best_mat = t.mat;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (valid_px) {
+            size_t px_off = size_t(py) * W + px;
+            uint2 bg_packed = __ldg(fixed_bg_u2 + bg_cam_base + px_off);
+            if (best_inv_z <= 0.0f) {
+                __stcs(out_rgbd_u2 + out_cam_base + px_off, bg_packed);
+            } else {
+                __half2 bg_h23 = *reinterpret_cast<const __half2*>(&bg_packed.y);
+                float bg_d_m = __half2float(__high2half(bg_h23));
+                float dyn_d_m = 0.01f / best_inv_z;
+                if (bg_d_m <= 0.0f || dyn_d_m < bg_d_m) {
+                    float far_m = cams[cam_i].pad2;
+                    if (HAS_TABLETOP && best_mat < -1.5f) {
+                        UniRasterCam cam = cams[cam_i];
+                        float best_z = dyn_d_m * 100.0f;
+                        float inv_focal = 1.0f / cam.focal;
+                        float rx_o = (sample_x - cam.cx) * inv_focal;
+                        float ry_o = (cam.cy - sample_y) * inv_focal;
+                        float3 hit_w = make_float3(
+                            cam.eye[0] + best_z * (cam.fwd[0] + rx_o * cam.right[0] + ry_o * cam.up[0]),
+                            cam.eye[1] + best_z * (cam.fwd[1] + rx_o * cam.right[1] + ry_o * cam.up[1]),
+                            cam.eye[2] + best_z * (cam.fwd[2] + rx_o * cam.right[2] + ry_o * cam.up[2])
+                        );
+                        float ao = 1.0f;
+                        int world_i = cam.world_idx;
+                        if (L >= 2) {
+                            const float* env_tf = poses + size_t(world_i) * L * 7;
+                            int l_max = (L > 2) ? (L - 1) : L;
+                            for (int lid = 1; lid < l_max; ++lid) {
+                                const float* ctf = env_tf + lid * 7;
+                                float dz_above = ctf[2] - hit_w.z;
+                                if (dz_above > 0.35f && dz_above < 16.0f) {
+                                    float dx_o = hit_w.x - (ctf[0] + 0.18f * dz_above);
+                                    float dy_o = hit_w.y - (ctf[1] + 0.12f * dz_above);
+                                    float d2_o = (dx_o * dx_o + dy_o * dy_o) * (1.0f / 30.0f);
+                                    if (d2_o < 3.0f) {
+                                        float h_w = expf(-dz_above * 0.13f);
+                                        ao *= (1.0f - 0.17f * h_w * expf(-d2_o));
+                                    }
+                                }
+                            }
+                            ao = fmaxf(ao, 0.68f);
+                        }
+                        float vign = 1.03f - 0.0005f * sqrtf((hit_w.x - 50.0f) * (hit_w.x - 50.0f) + hit_w.y * hit_w.y);
+                        vign = fminf(fmaxf(vign, 0.88f), 1.04f);
+                        float3 oak_c = world_table_dr != nullptr
+                            ? eval_dr_tabletop_srgb(hit_w.x, hit_w.y, ao * vign, world_table_dr + size_t(world_i) * 8)
+                            : eval_natural_oak_wood_srgb(hit_w.x, hit_w.y, ao * vign);
+                        best_r = oak_c.x;
+                        best_g = oak_c.y;
+                        best_b = oak_c.z;
+                    }
+                    if (far_m > 0.0f) dyn_d_m = fminf(dyn_d_m, far_m);
+                    __half2 h01 = __halves2half2(__float2half(best_r), __float2half(best_g));
+                    __half2 h23 = __halves2half2(__float2half(best_b), __float2half(dyn_d_m));
+                    uint2 out_p;
+                    out_p.x = *reinterpret_cast<const uint32_t*>(&h01);
+                    out_p.y = *reinterpret_cast<const uint32_t*>(&h23);
+                    __stcs(out_rgbd_u2 + out_cam_base + px_off, out_p);
+                } else {
+                    __stcs(out_rgbd_u2 + out_cam_base + px_off, bg_packed);
+                }
+            }
+        }
+    }
+}
+
+template <bool HAS_DYNAMIC, bool USE_CUBEMAP, bool HAS_TABLETOP, typename TileIdxT>
+__global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
+    const float* __restrict__ probes_pos_cm,
+    const uint8_t* __restrict__ probes_rgb,
+    const float* __restrict__ probes_rad_cm,
+    cudaTextureObject_t rgb_texture,
+    cudaTextureObject_t rgbd_lin_tex,
+    cudaTextureObject_t rgbd_nn_tex,
+    const UniRasterCam* __restrict__ cams,
+    const float* __restrict__ poses,
+    const int* __restrict__ tris,
+    const UniRasterProjVert* __restrict__ pv_all,
+    const int* __restrict__ tile_counts,
+    const TileIdxT* __restrict__ tile_lists,
+    uint8_t* __restrict__ out_rgb_u8,
+    __half* __restrict__ out_rgbd_f16,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int L,
+    int W,
+    int H,
+    int tiles_x,
+    int tiles_y,
+    int max_tile_tris,
+    int shadow_mode,
+    int mode,
+    int tiles_per_group,
+    int num_groups,
+    const float* __restrict__ world_table_dr = nullptr
+) {
+    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? 32 : 1];
+    __shared__ int s_pidx[3];
+    __shared__ float s_pw[3];
+    __shared__ float3 s_ppos[3];
+    __shared__ const float* s_prad[3];
+    __shared__ const uint8_t* s_prgb[3];
+    __shared__ int s_kcount;
+    __shared__ int s_zero_parallax;
+
+    int cam_i = blockIdx.x / num_groups;
+    int group_i = blockIdx.x - cam_i * num_groups;
+    if (cam_i >= N_cams) return;
+
+    int lin_tid = threadIdx.y * UNIRASTER_TILE_SZ + threadIdx.x;
+
+    UniRasterCam cam = cams[cam_i];
+    int world_i = cam.world_idx;
+    float3 eye = make_float3(cam.eye[0], cam.eye[1], cam.eye[2]);
+    float3 fwd = make_float3(cam.fwd[0], cam.fwd[1], cam.fwd[2]);
+    float3 right = make_float3(cam.right[0], cam.right[1], cam.right[2]);
+    float3 up = make_float3(cam.up[0], cam.up[1], cam.up[2]);
+    float inv_focal = 1.0f / cam.focal;
+
+    if (lin_tid == 0) {
+        int k_use = min(P, 3);
+        s_kcount = k_use;
+        float best_score[3] = {1e30f, 1e30f, 1e30f};
+        float best_d2[3] = {1e30f, 1e30f, 1e30f};
+        int best_i[3] = {0, 0, 0};
+        for (int pi = 0; pi < P; ++pi) {
+            float dx = eye.x - probes_pos_cm[pi * 3 + 0];
+            if (fabsf(dx) > 4500.0f) continue;
+            float dy = eye.y - probes_pos_cm[pi * 3 + 1];
+            if (fabsf(dy) > 4500.0f) continue;
+            float dz = eye.z - probes_pos_cm[pi * 3 + 2];
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= best_score[2]) continue;
+            float dist_cm = sqrtf(d2);
+            float score = d2;
+            if (dist_cm > 8.0f) {
+                float wall_r = USE_CUBEMAP
+                    ? (texCubemapLayered<float4>(rgbd_nn_tex, dy, dz, dx, pi).w * 100.0f)
+                    : sample_probe_depth_nn(probes_rad_cm, pi, S, make_float3(dx, dy, dz));
+                if (dist_cm > wall_r + 12.0f) {
+                    score = d2 + 1.0e9f;
+                }
+            }
+            if (score < best_score[0]) {
+                best_score[2] = best_score[1]; best_d2[2] = best_d2[1]; best_i[2] = best_i[1];
+                best_score[1] = best_score[0]; best_d2[1] = best_d2[0]; best_i[1] = best_i[0];
+                best_score[0] = score;         best_d2[0] = d2;         best_i[0] = pi;
+            } else if (score < best_score[1]) {
+                best_score[2] = best_score[1]; best_d2[2] = best_d2[1]; best_i[2] = best_i[1];
+                best_score[1] = score;         best_d2[1] = d2;         best_i[1] = pi;
+            } else if (score < best_score[2]) {
+                best_score[2] = score;         best_d2[2] = d2;         best_i[2] = pi;
+            }
+        }
+        float wsum = 0.0f;
+        for (int k = 0; k < k_use; ++k) {
+            int pid = best_i[k];
+            s_pidx[k] = pid;
+            s_ppos[k] = make_float3(probes_pos_cm[pid * 3 + 0], probes_pos_cm[pid * 3 + 1], probes_pos_cm[pid * 3 + 2]);
+            if (!USE_CUBEMAP) {
+                s_prad[k] = probes_rad_cm + size_t(pid) * 6 * S * S;
+                s_prgb[k] = probes_rgb + size_t(pid) * 6 * S * S * 3;
+            }
+            float dist_cm = sqrtf(best_d2[k]);
+            float wk = 1.0f / (6.0f + dist_cm * 0.035f * dist_cm);
+            if (best_score[k] >= 1.0e9f && k > 0) wk *= 1e-4f;
+            if (k == 2) wk *= 0.25f;
+            s_pw[k] = wk;
+            wsum += wk;
+        }
+        float inv_w = 1.0f / fmaxf(wsum, 1e-8f);
+        for (int k = 0; k < k_use; ++k) s_pw[k] *= inv_w;
+        s_zero_parallax = (USE_CUBEMAP && best_d2[0] < 0.0625f && shadow_mode == 0) ? 1 : 0;
+    }
+    __syncthreads();
+
+    int num_tiles = tiles_x * tiles_y;
+    int group_end = min((group_i + 1) * tiles_per_group, num_tiles);
+    const UniRasterProjVert* pv = HAS_DYNAMIC ? (pv_all + size_t(cam_i) * V) : nullptr;
+    int p0 = s_pidx[0];
+
+    for (int tile_idx = group_i * tiles_per_group; tile_idx < group_end; ++tile_idx) {
+        int tx = tile_idx % tiles_x;
+        int ty = tile_idx / tiles_x;
+        int px = tx * UNIRASTER_TILE_SZ + threadIdx.x;
+        int py = ty * UNIRASTER_TILE_SZ + threadIdx.y;
+        bool valid_px = (px < W && py < H);
+
+        float best_r = 0.0f, best_g = 0.0f, best_b = 0.0f;
+        float best_z = 1e9f;
+        float best_inv_z = 0.0f;
+        float best_mat = 0.0f;
+
+        if (USE_CUBEMAP && s_zero_parallax != 0) {
+            // Ultra-Fast Path: Foreground-First Dynamic Rasterizer + Unified RGBA16F Cubemap TMU
+            if (HAS_DYNAMIC) {
+                size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
+                int count = min(tile_counts[flat_tile], max_tile_tris);
+                if (count > 0) {
+                    float sample_x = float(px) + 0.5f;
+                    float sample_y = float(py) + 0.5f;
+                    for (int base = 0; base < count; base += 32) {
+                        int chunk = min(32, count - base);
+                        if (lin_tid < chunk) {
+                            int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
+                            SharedTriV4 st;
+                            load_shared_tri_v4(pv, tris, tri_id, st);
+                            s_tris[lin_tid] = st;
+                        }
+                        __syncthreads();
+                        if (valid_px) {
+                            #pragma unroll 4
+                            for (int k = 0; k < chunk; ++k) {
+                                const SharedTriV4& t = s_tris[k];
+                                if (t.valid < 0.0f) continue;
+                                float w0 = fmaf(t.e0_a, sample_x, fmaf(t.e0_b, sample_y, t.e0_c));
+                                if (w0 >= -1e-6f) {
+                                    float w1 = fmaf(t.e1_a, sample_x, fmaf(t.e1_b, sample_y, t.e1_c));
+                                    if (w1 >= -1e-6f && (w0 + w1) <= 1.000001f) {
+                                        float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
+                                        if (iz > best_inv_z && iz > 1e-6f) {
+                                            best_inv_z = iz;
+                                            best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                                            best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                                            best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
+                                            if (HAS_TABLETOP) best_mat = t.mat;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    }
+                }
+            }
+
+            if (valid_px) {
+                float rx = (float(px) + 0.5f - cam.cx) * inv_focal;
+                float ry = (cam.cy - (float(py) + 0.5f)) * inv_focal;
+                float3 raw_ray = make_float3(
+                    fwd.x + rx * right.x + ry * up.x,
+                    fwd.y + rx * right.y + ry * up.y,
+                    fwd.z + rx * right.z + ry * up.z
+                );
+                float inv_rlen = rsqrtf(fmaxf(f3_dot(raw_ray, raw_ray), 1e-12f));
+                float3 d = f3_mul(raw_ray, inv_rlen);
+                float cos_fwd = f3_dot(d, fwd);
+
+                float4 c_lin = texCubemapLayered<float4>(rgbd_lin_tex, d.y, d.z, d.x, p0);
+                float4 c_nn = texCubemapLayered<float4>(rgbd_nn_tex, d.y, d.z, d.x, p0);
+                float d_lin = c_lin.w * 100.0f;
+                float d_nn = c_nn.w * 100.0f;
+                float bg_z_cm = ((fabsf(d_lin - d_nn) > 42.5f) ? d_nn : d_lin) * cos_fwd;
+
+                if (HAS_DYNAMIC && best_inv_z > 0.0f && (best_inv_z * bg_z_cm) > 1.0f) {
+                    best_z = 1.0f / best_inv_z;
+                } else {
+                    best_r = c_lin.x;
+                    best_g = c_lin.y;
+                    best_b = c_lin.z;
+                    best_z = bg_z_cm;
+                    best_mat = 0.0f;
+                }
+            }
+        } else {
+            // General 6-DoF Parallax Multi-Probe Path (Unified RGBA16F Cubemap TMU + Adaptive Early-Exit)
+            if (valid_px) {
+                float rx = (float(px) + 0.5f - cam.cx) * inv_focal;
+                float ry = (cam.cy - (float(py) + 0.5f)) * inv_focal;
+                float3 raw_ray = make_float3(
+                    fwd.x + rx * right.x + ry * up.x,
+                    fwd.y + rx * right.y + ry * up.y,
+                    fwd.z + rx * right.z + ry * up.z
+                );
+                float inv_rlen = rsqrtf(fmaxf(f3_dot(raw_ray, raw_ray), 1e-12f));
+                float3 d = f3_mul(raw_ray, inv_rlen);
+                float cos_fwd = f3_dot(d, fwd);
+
+                float d_init0 = USE_CUBEMAP
+                    ? (texCubemapLayered<float4>(rgbd_nn_tex, d.y, d.z, d.x, p0).w * 100.0f)
+                    : sample_probe_depth_nn(probes_rad_cm, p0, S, d);
+                float d_init1 = d_init0;
+                if (s_kcount > 1) {
+                    d_init1 = USE_CUBEMAP
+                        ? (texCubemapLayered<float4>(rgbd_nn_tex, d.y, d.z, d.x, s_pidx[1]).w * 100.0f)
+                        : sample_probe_depth_nn(probes_rad_cm, s_pidx[1], S, d);
+                }
+                float t_min_seed = fminf(d_init0, d_init1);
+
+                float3 prgb0;
+                float pt0, perr0;
+                if (USE_CUBEMAP) {
+                    trace_single_probe_cubemap(
+                        rgbd_lin_tex, rgbd_nn_tex, p0, s_ppos[0], eye, d, t_min_seed, prgb0, pt0, perr0
+                    );
+                } else {
+                    trace_single_probe(
+                        s_prgb[0], s_prad[0], rgb_texture, p0, P * 6 * S, s_ppos[0], S, eye, d, t_min_seed, prgb0, pt0, perr0
+                    );
+                }
+
+                float vis_w0 = s_pw[0] / (1.0f + 42.0f * perr0 * perr0);
+                float3 acc_rgb = f3_mul(prgb0, vis_w0);
+                float acc_w = vis_w0;
+                float best_err = perr0;
+                float best_t_ray = pt0;
+
+                if (s_kcount > 1 && (perr0 >= 0.015f || s_pw[1] >= 0.05f)) {
+                    float3 prgb1;
+                    float pt1, perr1;
+                    if (USE_CUBEMAP) {
+                        trace_single_probe_cubemap(
+                            rgbd_lin_tex, rgbd_nn_tex, s_pidx[1], s_ppos[1], eye, d, d_init1, prgb1, pt1, perr1
+                        );
+                    } else {
+                        trace_single_probe(
+                            s_prgb[1], s_prad[1], rgb_texture, s_pidx[1], P * 6 * S, s_ppos[1], S, eye, d, d_init1, prgb1, pt1, perr1
+                        );
+                    }
+                    float vis_w1 = s_pw[1] / (1.0f + 42.0f * perr1 * perr1);
+                    acc_rgb = f3_add(acc_rgb, f3_mul(prgb1, vis_w1));
+                    acc_w += vis_w1;
+                    if (perr1 < best_err) {
+                        best_err = perr1;
+                        best_t_ray = pt1;
+                    }
+                }
+
+                if (s_kcount > 2 && (best_err >= 0.015f || s_pw[2] >= 0.08f)) {
+                    float d_init2 = USE_CUBEMAP
+                        ? (texCubemapLayered<float4>(rgbd_nn_tex, d.y, d.z, d.x, s_pidx[2]).w * 100.0f)
+                        : sample_probe_depth_nn(probes_rad_cm, s_pidx[2], S, d);
+                    float3 prgb2;
+                    float pt2, perr2;
+                    if (USE_CUBEMAP) {
+                        trace_single_probe_cubemap(
+                            rgbd_lin_tex, rgbd_nn_tex, s_pidx[2], s_ppos[2], eye, d, d_init2, prgb2, pt2, perr2
+                        );
+                    } else {
+                        trace_single_probe(
+                            s_prgb[2], s_prad[2], rgb_texture, s_pidx[2], P * 6 * S, s_ppos[2], S, eye, d, d_init2, prgb2, pt2, perr2
+                        );
+                    }
+                    float vis_w2 = s_pw[2] / (1.0f + 42.0f * perr2 * perr2);
+                    acc_rgb = f3_add(acc_rgb, f3_mul(prgb2, vis_w2));
+                    acc_w += vis_w2;
+                    if (perr2 < best_err) {
+                        best_err = perr2;
+                        best_t_ray = pt2;
+                    }
+                }
+
+                float inv_aw = 1.0f / fmaxf(acc_w, 1e-8f);
+                best_r = acc_rgb.x * inv_aw;
+                best_g = acc_rgb.y * inv_aw;
+                best_b = acc_rgb.z * inv_aw;
+                best_z = best_t_ray * cos_fwd;
+                best_inv_z = (best_z > 1e-4f && best_z < 1e8f) ? (1.0f / best_z) : 0.0f;
+
+                if (shadow_mode == 1 && best_z < 2200.0f && L >= 2) {
+                    float3 w_pt = f3_add(eye, f3_mul(d, best_t_ray));
+                    const float* env_tf = poses + size_t(world_i) * L * 7;
+                    float sh_atten = 1.0f;
+                    for (int lid = 1; lid < L; ++lid) {
+                        const float* ctf = env_tf + lid * 7;
+                        float dz_g = w_pt.z - ctf[2];
+                        if (dz_g > -18.0f && dz_g < 18.0f) {
+                            float3 rel_b = make_float3(w_pt.x - ctf[0], w_pt.y - ctf[1], 0.0f);
+                            float4 q_inv = make_float4(-ctf[3], -ctf[4], -ctf[5], ctf[6]);
+                            float3 loc_b = uniraster_quat_rotate(q_inv, rel_b);
+                            float dx_b = fmaxf(fabsf(loc_b.x - 6.0f) - 19.0f, 0.0f) * (1.0f / 20.0f);
+                            float dy_b = fmaxf(fabsf(loc_b.y - 5.0f) - 91.0f, 0.0f) * (1.0f / 20.0f);
+                            float d2 = dx_b * dx_b + dy_b * dy_b;
+                            if (d2 < 2.2f) {
+                                sh_atten *= (1.0f - 0.36f * expf(-1.7f * d2));
+                            }
+                        }
+                    }
+                    best_r *= sh_atten;
+                    best_g *= sh_atten;
+                    best_b *= (sh_atten * 0.97f + 0.03f);
+                }
+            }
+
+            if (HAS_DYNAMIC) {
+                size_t flat_tile = size_t(cam_i) * num_tiles + tile_idx;
+                int count = min(tile_counts[flat_tile], max_tile_tris);
+                if (count > 0) {
+                    float sample_x = float(px) + 0.5f;
+                    float sample_y = float(py) + 0.5f;
+                    bool dyn_hit = false;
+                    for (int base = 0; base < count; base += 32) {
+                        int chunk = min(32, count - base);
+                        if (lin_tid < chunk) {
+                            int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
+                            SharedTriV4 st;
+                            load_shared_tri_v4(pv, tris, tri_id, st);
+                            s_tris[lin_tid] = st;
+                        }
+                        __syncthreads();
+                        if (valid_px) {
+                            #pragma unroll 4
+                            for (int k = 0; k < chunk; ++k) {
+                                const SharedTriV4& t = s_tris[k];
+                                if (t.valid < 0.0f) continue;
+                                float w0 = fmaf(t.e0_a, sample_x, fmaf(t.e0_b, sample_y, t.e0_c));
+                                if (w0 >= -1e-6f) {
+                                    float w1 = fmaf(t.e1_a, sample_x, fmaf(t.e1_b, sample_y, t.e1_c));
+                                    if (w1 >= -1e-6f && (w0 + w1) <= 1.000001f) {
+                                        float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
+                                        if (iz > best_inv_z && iz > 1e-6f) {
+                                            best_inv_z = iz;
+                                            best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
+                                            best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
+                                            best_b = fmaf(w0, t.db0, fmaf(w1, t.db1, t.b2));
+                                            if (HAS_TABLETOP) best_mat = t.mat;
+                                            dyn_hit = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    if (valid_px && dyn_hit) {
+                        best_z = 1.0f / best_inv_z;
+                    }
+                }
+            }
+        }
+
+        if (HAS_DYNAMIC && HAS_TABLETOP && valid_px && best_mat < -1.5f && best_z < 1e7f) {
+            float rx_o = (float(px) + 0.5f - cam.cx) * inv_focal;
+            float ry_o = (cam.cy - (float(py) + 0.5f)) * inv_focal;
+            float3 hit_w = make_float3(
+                eye.x + best_z * (fwd.x + rx_o * right.x + ry_o * up.x),
+                eye.y + best_z * (fwd.y + rx_o * right.y + ry_o * up.y),
+                eye.z + best_z * (fwd.z + rx_o * right.z + ry_o * up.z)
+            );
+            float ao = 1.0f;
+            if (L >= 2) {
+                const float* env_tf = poses + size_t(world_i) * L * 7;
+                int l_max = (L > 2) ? (L - 1) : L;
+                for (int lid = 1; lid < l_max; ++lid) {
+                    const float* ctf = env_tf + lid * 7;
+                    float dz_above = ctf[2] - hit_w.z;
+                    if (dz_above > 0.35f && dz_above < 16.0f) {
+                        float dx_o = hit_w.x - (ctf[0] + 0.18f * dz_above);
+                        float dy_o = hit_w.y - (ctf[1] + 0.12f * dz_above);
+                        float d2_o = (dx_o * dx_o + dy_o * dy_o) * (1.0f / 30.0f);
+                        if (d2_o < 3.0f) {
+                            float h_w = expf(-dz_above * 0.13f);
+                            ao *= (1.0f - 0.17f * h_w * expf(-d2_o));
+                        }
+                    }
+                }
+                ao = fmaxf(ao, 0.68f);
+            }
+            float vign = 1.03f - 0.0005f * sqrtf((hit_w.x - 50.0f) * (hit_w.x - 50.0f) + hit_w.y * hit_w.y);
+            vign = fminf(fmaxf(vign, 0.88f), 1.04f);
+            float3 oak_c = world_table_dr != nullptr
+                ? eval_dr_tabletop_srgb(hit_w.x, hit_w.y, ao * vign, world_table_dr + size_t(world_i) * 8)
+                : eval_natural_oak_wood_srgb(hit_w.x, hit_w.y, ao * vign);
+            best_r = oak_c.x;
+            best_g = oak_c.y;
+            best_b = oak_c.z;
+        }
+
+        if (valid_px) {
+            size_t out_px = (size_t(cam_i) * H + py) * W + px;
+            if (mode == 0) {
+                out_rgb_u8[out_px * 3 + 0] = uint8_t(fminf(fmaxf(best_r * 255.0f + 0.5f, 0.0f), 255.0f));
+                out_rgb_u8[out_px * 3 + 1] = uint8_t(fminf(fmaxf(best_g * 255.0f + 0.5f, 0.0f), 255.0f));
+                out_rgb_u8[out_px * 3 + 2] = uint8_t(fminf(fmaxf(best_b * 255.0f + 0.5f, 0.0f), 255.0f));
+            } else {
+                float d_m = (best_z < 1e8f) ? (best_z * 0.01f) : 0.0f;
+                if (cam.pad2 > 0.0f) d_m = fminf(d_m, cam.pad2);
+                store_rgbd_f16_vec64(out_rgbd_f16, out_px, best_r, best_g, best_b, d_m);
+            }
+        }
+    }
+}
+
+template <typename TileIdxT, bool UNISIM_SHADING = false>
+static int launch_lightfield_v4_core(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    unsigned long long rgb_texture,
+    const void* cubemap_handle,
+    const void* fixed_bg_rgbd_f16,
+    int num_cameras_fixed,
+    const float* poses,
+    UniRasterCam* cam_scratch,
+    UniRasterProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    TileIdxT* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int has_tabletop,
+    float exp_scale,
+    int shadow_mode,
+    int mode,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    cudaStream_t stream
+) {
+    int tiles_x = (W + UNIRASTER_TILE_SZ - 1) / UNIRASTER_TILE_SZ;
+    int tiles_y = (H + UNIRASTER_TILE_SZ - 1) / UNIRASTER_TILE_SZ;
+    int num_tiles = tiles_x * tiles_y;
+    bool has_dynamic = V > 0 && T > 0;
+
+    if (has_dynamic) {
+        cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream);
+        const int blk_sz = 128;
+        if (V >= 2 * T) {
+            size_t total_t = size_t(N_cams) * T;
+            int grid_t = int((total_t + blk_sz - 1) / blk_sz);
+            k_project_shade_and_bin_triangles_v4<TileIdxT, UNISIM_SHADING><<<grid_t, blk_sz, 0, stream>>>(
+                v_pos, v_nrm, v_col, v_link, tris, poses, cam_scratch, pv_scratch,
+                tile_counts_scratch, tile_lists_scratch, N_cams, V, T, L, W, H,
+                tiles_x, tiles_y, max_tile_tris, exp_scale, link_mat_dr, world_light_dr
+            );
+        } else {
+            size_t total_v = size_t(N_cams) * V;
+            int grid_v = int((total_v + blk_sz - 1) / blk_sz);
+            k_project_and_shade_verts_v4<UNISIM_SHADING><<<grid_v, blk_sz, 0, stream>>>(
+                v_pos, v_nrm, v_col, v_link, poses, cam_scratch, pv_scratch,
+                N_cams, V, L, W, H, exp_scale, link_mat_dr, world_light_dr
+            );
+            size_t total_t = size_t(N_cams) * T;
+            int grid_t = int((total_t + blk_sz - 1) / blk_sz);
+            k_bin_triangles_v4<TileIdxT><<<grid_t, blk_sz, 0, stream>>>(
+                tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
+                N_cams, V, T, W, H, tiles_x, tiles_y, max_tile_tris
+            );
+        }
+    }
+
+    dim3 blk_r(UNIRASTER_TILE_SZ, UNIRASTER_TILE_SZ, 1);
+
+    if (fixed_bg_rgbd_f16 != nullptr && num_cameras_fixed > 0 && shadow_mode == 0 && mode == 1) {
+        // Ultra-lean L2-cached fixed-camera fast path: fine-grained tile groups eliminate dynamic load imbalance.
+        const int target_blocks = has_dynamic ? 65536 : 32768;
+        int groups_per_camera = min(num_tiles, max(1, (target_blocks + N_cams - 1) / N_cams));
+        int tiles_per_group = (num_tiles + groups_per_camera - 1) / groups_per_camera;
+        int num_groups = (num_tiles + tiles_per_group - 1) / tiles_per_group;
+        int total_blocks = num_groups * N_cams;
+        const uint2* bg_u2 = reinterpret_cast<const uint2*>(fixed_bg_rgbd_f16);
+        uint2* out_u2 = reinterpret_cast<uint2*>(out_frames);
+
+        if (has_dynamic) {
+            if (has_tabletop) {
+                k_raster_fixed_bg_v4<true, true, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                    bg_u2, cam_scratch, poses, tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
+                    out_u2, N_cams, num_cameras_fixed, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                    tiles_per_group, num_groups, world_table_dr
+                );
+            } else {
+                k_raster_fixed_bg_v4<true, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                    bg_u2, cam_scratch, poses, tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
+                    out_u2, N_cams, num_cameras_fixed, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                    tiles_per_group, num_groups, nullptr
+                );
+            }
+        } else {
+            k_raster_fixed_bg_v4<false, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                bg_u2, cam_scratch, poses, tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
+                out_u2, N_cams, num_cameras_fixed, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                tiles_per_group, num_groups, nullptr
+            );
+        }
+        return int(cudaGetLastError());
+    }
+
+    const int target_blocks = 16384;
+    int groups_per_camera = min(num_tiles, max(1, (target_blocks + N_cams - 1) / N_cams));
+    int tiles_per_group = (num_tiles + groups_per_camera - 1) / groups_per_camera;
+    int num_groups = (num_tiles + tiles_per_group - 1) / tiles_per_group;
+    int total_blocks = num_groups * N_cams;
+
+    const UniRasterProbeCubemaps* cm = reinterpret_cast<const UniRasterProbeCubemaps*>(cubemap_handle);
+    bool use_cm = (cm != nullptr && cm->rgbd_lin_tex != 0 && cm->rgbd_nn_tex != 0);
+    cudaTextureObject_t cm_lin = use_cm ? cm->rgbd_lin_tex : 0;
+    cudaTextureObject_t cm_nn = use_cm ? cm->rgbd_nn_tex : 0;
+    uint8_t* out_u8 = (mode == 0) ? reinterpret_cast<uint8_t*>(out_frames) : nullptr;
+    __half* out_f16 = (mode == 1) ? reinterpret_cast<__half*>(out_frames) : nullptr;
+
+    if (has_dynamic) {
+        if (use_cm) {
+            if (has_tabletop) {
+                k_raster_lightfield_tiles_v4<true, true, true, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                    probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
+                    cm_lin, cm_nn, cam_scratch, poses, tris, pv_scratch,
+                    tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
+                    P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                    shadow_mode, mode, tiles_per_group, num_groups, world_table_dr
+                );
+            } else {
+                k_raster_lightfield_tiles_v4<true, true, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                    probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
+                    cm_lin, cm_nn, cam_scratch, poses, tris, pv_scratch,
+                    tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
+                    P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                    shadow_mode, mode, tiles_per_group, num_groups, nullptr
+                );
+            }
+        } else {
+            if (has_tabletop) {
+                k_raster_lightfield_tiles_v4<true, false, true, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                    probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
+                    0, 0, cam_scratch, poses, tris, pv_scratch,
+                    tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
+                    P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                    shadow_mode, mode, tiles_per_group, num_groups, world_table_dr
+                );
+            } else {
+                k_raster_lightfield_tiles_v4<true, false, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                    probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
+                    0, 0, cam_scratch, poses, tris, pv_scratch,
+                    tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
+                    P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                    shadow_mode, mode, tiles_per_group, num_groups, nullptr
+                );
+            }
+        }
+    } else {
+        if (use_cm) {
+            k_raster_lightfield_tiles_v4<false, true, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
+                cm_lin, cm_nn, cam_scratch, poses, tris, pv_scratch,
+                tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
+                P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                shadow_mode, mode, tiles_per_group, num_groups, nullptr
+            );
+        } else {
+            k_raster_lightfield_tiles_v4<false, false, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
+                0, 0, cam_scratch, poses, tris, pv_scratch,
+                tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
+                P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                shadow_mode, mode, tiles_per_group, num_groups, nullptr
+            );
+        }
+    }
+    return int(cudaGetLastError());
+}
+
+UNIRASTER_API int uniraster_cuda_render_lightfield_v4_batch(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    unsigned long long rgb_texture,
+    const void* cubemap_handle,
+    const float* poses,
+    const float* cam_deg,
+    const float* cam_intrinsics_dr,
+    const float* link_mat_dr,
+    const float* world_light_dr,
+    const float* world_table_dr,
+    UniRasterCam* cam_scratch,
+    UniRasterProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int N_cams,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_idx_u16,
+    int has_tabletop,
+    float fov_deg,
+    float exp_scale,
+    float max_depth_m,
+    int shadow_mode,
+    int mode,
+    int cams_per_world,
+    void* stream_ptr
+) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int k_cams = (cams_per_world > 1) ? cams_per_world : 1;
+    (void)max_depth_m;
+    k_build_cameras<<<(N_cams + 127) / 128, 128, 0, stream>>>(
+        cam_deg, nullptr, cam_scratch, N_cams, W, fov_deg, k_cams, H, cam_intrinsics_dr
+    );
+    if (tile_idx_u16) {
+        return launch_lightfield_v4_core<uint16_t>(
+            v_pos, v_nrm, v_col, v_link, tris, probes_pos_cm, probes_rgb, probes_rad_cm,
+            rgb_texture, cubemap_handle, nullptr, 0, poses, cam_scratch, pv_scratch,
+            tile_counts_scratch, reinterpret_cast<uint16_t*>(tile_lists_scratch),
+            out_frames, P, S, N_cams, V, T, L, W, H, max_tile_tris, has_tabletop, exp_scale,
+            shadow_mode, mode, link_mat_dr, world_light_dr, world_table_dr, stream
+        );
+    }
+    return launch_lightfield_v4_core<int>(
+        v_pos, v_nrm, v_col, v_link, tris, probes_pos_cm, probes_rgb, probes_rad_cm,
+        rgb_texture, cubemap_handle, nullptr, 0, poses, cam_scratch, pv_scratch,
+        tile_counts_scratch, reinterpret_cast<int*>(tile_lists_scratch),
+        out_frames, P, S, N_cams, V, T, L, W, H, max_tile_tris, has_tabletop, exp_scale,
+        shadow_mode, mode, link_mat_dr, world_light_dr, world_table_dr, stream
+    );
+}
+
+UNIRASTER_API int uniraster_cuda_render_batch_fused(
+    const float* v_pos,
+    const float* v_nrm,
+    const float* v_col,
+    const int* v_link,
+    const int* tris,
+    const float* probes_pos_cm,
+    const uint8_t* probes_rgb,
+    const float* probes_rad_cm,
+    unsigned long long rgb_texture,
+    const void* cubemap_handle,
+    const void* fixed_bg_rgbd_f16,
+    const float* body_pos_w,
+    const float* body_quat_w,
+    const float* env_origins,
+    const int* cam_body_ids,
+    const float* cam_off_pos,
+    const float* cam_off_quat,
+    const float* cam_far_m,
+    UniRasterCam* cam_scratch,
+    float* packed_poses_scratch,
+    UniRasterProjVert* pv_scratch,
+    int* tile_counts_scratch,
+    void* tile_lists_scratch,
+    void* out_frames,
+    int P,
+    int S,
+    int env_start,
+    int env_count,
+    int total_envs,
+    int num_bodies,
+    int num_cameras,
+    int all_cameras_fixed,
+    int V,
+    int T,
+    int L,
+    int W,
+    int H,
+    int max_tile_tris,
+    int tile_idx_u16,
+    int has_tabletop,
+    float fov_deg,
+    float exp_scale,
+    int shadow_mode,
+    int mode,
+    void* stream_ptr
+) {
+    (void)total_envs;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int n_cams = env_count * num_cameras;
+    bool has_dynamic = V > 0 && T > 0;
+    const float deg2rad = 3.14159265358979323846f / 180.0f;
+    float focal = 0.5f * float(H) / tanf(0.5f * fov_deg * deg2rad);
+
+    int prep_items = max(n_cams, has_dynamic ? (env_count * num_bodies) : 0);
+    if (prep_items > 0) {
+        k_prepare_batch_state<<<(prep_items + 127) / 128, 128, 0, stream>>>(
+            body_pos_w, body_quat_w, env_origins, cam_body_ids, cam_off_pos, cam_off_quat, cam_far_m,
+            cam_scratch, has_dynamic ? packed_poses_scratch : nullptr,
+            env_start, env_count, num_bodies, num_cameras, W, H, focal
+        );
+    }
+
+    const void* bg_cache = (all_cameras_fixed != 0) ? fixed_bg_rgbd_f16 : nullptr;
+    int n_cams_fixed = (bg_cache != nullptr) ? num_cameras : 0;
+
+    if (tile_idx_u16) {
+        return launch_lightfield_v4_core<uint16_t, true>(
+            v_pos, v_nrm, v_col, v_link, tris, probes_pos_cm, probes_rgb, probes_rad_cm,
+            rgb_texture, cubemap_handle, bg_cache, n_cams_fixed, packed_poses_scratch, cam_scratch, pv_scratch,
+            tile_counts_scratch, reinterpret_cast<uint16_t*>(tile_lists_scratch),
+            out_frames, P, S, n_cams, V, T, L, W, H, max_tile_tris, has_tabletop, exp_scale,
+            shadow_mode, mode, nullptr, nullptr, nullptr, stream
+        );
+    }
+    return launch_lightfield_v4_core<int, true>(
+        v_pos, v_nrm, v_col, v_link, tris, probes_pos_cm, probes_rgb, probes_rad_cm,
+        rgb_texture, cubemap_handle, bg_cache, n_cams_fixed, packed_poses_scratch, cam_scratch, pv_scratch,
+        tile_counts_scratch, reinterpret_cast<int*>(tile_lists_scratch),
+        out_frames, P, S, n_cams, V, T, L, W, H, max_tile_tris, has_tabletop, exp_scale,
+        shadow_mode, mode, nullptr, nullptr, nullptr, stream
+    );
 }

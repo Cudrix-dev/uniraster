@@ -27,15 +27,40 @@ _VERTICAL_AXIS_TOLERANCE = 1e-4
 
 
 class _CudaRgbTexture:
-    def __init__(self, lib: ctypes.CDLL, handle: int, rgba: torch.Tensor) -> None:
+    def __init__(self, lib: ctypes.CDLL, handle: int, rgba: torch.Tensor, dev: torch.device) -> None:
         self.lib = lib
         self.handle = handle
         self.rgba = rgba
+        self.dev = dev
 
     def close(self) -> None:
         if self.handle:
-            self.lib.uniraster_cuda_destroy_rgb_texture(self.handle)
-            self.handle = 0
+            try:
+                with torch.cuda.device(self.dev):
+                    self.lib.uniraster_cuda_destroy_rgb_texture(self.handle)
+            finally:
+                self.handle = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class _CudaProbeCubemaps:
+    def __init__(self, lib: ctypes.CDLL, handle: int, dev: torch.device) -> None:
+        self.lib = lib
+        self.handle = handle
+        self.dev = dev
+
+    def close(self) -> None:
+        if self.handle:
+            try:
+                with torch.cuda.device(self.dev):
+                    self.lib.uniraster_cuda_destroy_probe_cubemaps(self.handle)
+            finally:
+                self.handle = 0
 
     def __del__(self) -> None:
         try:
@@ -109,6 +134,45 @@ class SplitSpaceSensor:
         self.lib.uniraster_cuda_destroy_rgb_texture.argtypes = [ctypes.c_uint64]
         self.lib.uniraster_cuda_destroy_rgb_texture.restype = ctypes.c_int
 
+        self.lib.uniraster_cuda_create_probe_cubemaps.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        self.lib.uniraster_cuda_create_probe_cubemaps.restype = ctypes.c_int
+        self.lib.uniraster_cuda_destroy_probe_cubemaps.argtypes = [ctypes.c_void_p]
+        self.lib.uniraster_cuda_destroy_probe_cubemaps.restype = ctypes.c_int
+
+        self._fn_v4 = self.lib.uniraster_cuda_render_lightfield_v4_batch
+        self._fn_v4.argtypes = (
+            [ctypes.c_void_p] * 8
+            + [ctypes.c_uint64]
+            + [ctypes.c_void_p] * 12
+            + [ctypes.c_int] * 11
+            + [
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+            ]
+        )
+        self._fn_v4.restype = ctypes.c_int
+
+        self._fn_fused = self.lib.uniraster_cuda_render_batch_fused
+        self._fn_fused.argtypes = (
+            [ctypes.c_void_p] * 8
+            + [ctypes.c_uint64]
+            + [ctypes.c_void_p] * 15
+            + [ctypes.c_int] * 16
+            + [ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        )
+        self._fn_fused.restype = ctypes.c_int
+
         self._has_user_dyn = dynamic_meshes is not None and dynamic_meshes.num_links > 0
         reg = dynamic_meshes if dynamic_meshes is not None else DynamicMeshRegistry()
         md = reg.build_dict()
@@ -162,12 +226,34 @@ class SplitSpaceSensor:
                 self.v_link = torch.from_numpy(md["v_link"]).to(self.dev).contiguous()
                 self.tris = torch.from_numpy(md["tris"]).to(self.dev).contiguous()
 
+            self._has_tabletop = bool(
+                self._has_user_dyn and self.v_col is not None and (self.v_col[:, 3] < -1.5).any().item()
+            )
+
             self.P = int(self.probes_pos.shape[0])
             self.S = int(self.probes_rgb.shape[2])
+
+            cm_owner: _CudaProbeCubemaps | None = (
+                shared_scene_tensors.get("cubemap_owner") if shared_scene_tensors is not None else None
+            )
+            if cm_owner is None:
+                cm_ptr = ctypes.c_void_p()
+                cm_err = self.lib.uniraster_cuda_create_probe_cubemaps(
+                    self.probes_rgb.data_ptr(),
+                    self.probes_rad.data_ptr(),
+                    self.P,
+                    self.S,
+                    ctypes.byref(cm_ptr),
+                )
+                if cm_err == 0 and cm_ptr.value:
+                    cm_owner = _CudaProbeCubemaps(self.lib, int(cm_ptr.value), self.dev)
+            self._cubemap_owner = cm_owner
+            self._cubemap_handle = cm_owner.handle if cm_owner is not None else 0
+
             owner: _CudaRgbTexture | None = (
                 shared_scene_tensors.get("rgb_texture_owner") if shared_scene_tensors is not None else None
             )
-            if owner is None:
+            if owner is None and self._cubemap_handle == 0:
                 rgba = torch.empty((*self.probes_rgb.shape[:-1], 4), dtype=torch.uint8, device=self.dev)
                 rgba[..., :3] = self.probes_rgb
                 rgba[..., 3] = 255
@@ -176,7 +262,7 @@ class SplitSpaceSensor:
                     rgba.data_ptr(), self.S, self.P * 6 * self.S, self.S * 4, ctypes.byref(handle)
                 )
                 if error == 0:
-                    owner = _CudaRgbTexture(self.lib, handle.value, rgba)
+                    owner = _CudaRgbTexture(self.lib, handle.value, rgba, self.dev)
             self._rgb_texture_owner = owner
             self._rgb_texture = owner.handle if owner is not None else 0
 
@@ -192,14 +278,18 @@ class SplitSpaceSensor:
             tiles_y = (self.H + TILE_SZ - 1) // TILE_SZ
             num_tiles = tiles_x * tiles_y
 
-            max_safe_grid_y = max(
-                self.cams_per_world,
-                (CUDA_MAX_GRID_Y // self.cams_per_world) * self.cams_per_world,
-            )
             if self._has_user_dyn:
+                # Lossless per-tile cap: a tile can never hold more than T unique triangles.
+                # Using 16-bit indices when T <= 65,535 shrinks tile_lists scratch VRAM by 8x-57x.
+                self._tile_idx_u16 = self.T <= 65535
+                self._max_tile_tris = min(MAX_TILE_TRIS, max(32, ((self.T + 31) // 32) * 32))
+                tile_elem_bytes = 2 if self._tile_idx_u16 else 4
                 bytes_per_cam = max(
                     1,
-                    num_tiles * MAX_TILE_TRIS * 4 + max(1, self.V) * 32 + num_tiles * 4 + 80,
+                    num_tiles * self._max_tile_tris * tile_elem_bytes
+                    + max(1, self.V) * 32
+                    + num_tiles * 4
+                    + 80,
                 )
                 try:
                     free_bytes, _ = torch.cuda.mem_get_info(self.dev)
@@ -208,14 +298,29 @@ class SplitSpaceSensor:
                     vram_cap = max(self.cams_per_world, budget_bytes // bytes_per_cam)
                 except Exception:
                     vram_cap = int(cfg.max_scratch_cams)
-                target_cams = min(int(cfg.max_scratch_cams), vram_cap, max_safe_grid_y)
+                # L2-cache-aware chunk cap: keep pv_scratch + active tile_counts/lists resident in GPU L2
+                # across project -> bin -> raster so intermediate vertex/tile traffic stays on-chip.
+                try:
+                    l2_bytes = int(getattr(torch.cuda.get_device_properties(self.dev), "L2_cache_size", 0))
+                except Exception:
+                    l2_bytes = 0
+                if l2_bytes > 0:
+                    l2_hot_per_cam = max(1, max(1, self.V) * 32 + num_tiles * 4 + 80)
+                    l2_target_bytes = max(16 * 1024 * 1024, int(l2_bytes * 0.55))
+                    l2_cap = max(512, self.cams_per_world, l2_target_bytes // l2_hot_per_cam)
+                else:
+                    l2_cap = int(cfg.max_scratch_cams)
+                target_cams = min(max(int(cfg.max_scratch_cams), self.cams_per_world), vram_cap, l2_cap)
                 aligned_chunk = max(
                     self.cams_per_world,
-                    min(max_safe_grid_y, (target_cams // self.cams_per_world) * self.cams_per_world),
+                    (target_cams // self.cams_per_world) * self.cams_per_world,
                 )
                 self._scratch_cams = min(self.num_envs, aligned_chunk)
             else:
-                self._scratch_cams = min(self.num_envs, max_safe_grid_y)
+                self._tile_idx_u16 = True
+                self._max_tile_tris = 32
+                # v4 uses 1D flattened grid launches (>65,535 cams in one shot with zero slicing)
+                self._scratch_cams = self.num_envs
 
             self.cam_scratch = torch.empty((self._scratch_cams, 20), dtype=torch.float32, device=self.dev)
             self.pv_scratch = torch.empty(
@@ -226,9 +331,10 @@ class SplitSpaceSensor:
             self.tile_counts = torch.empty(
                 (self._scratch_cams * num_tiles,), dtype=torch.int32, device=self.dev
             )
+            tile_list_dtype = torch.int16 if self._tile_idx_u16 else torch.int32
             self.tile_lists = torch.empty(
-                (self._scratch_cams * num_tiles * MAX_TILE_TRIS,) if self._has_user_dyn else (1,),
-                dtype=torch.int32,
+                (self._scratch_cams * num_tiles * self._max_tile_tris,) if self._has_user_dyn else (1,),
+                dtype=tile_list_dtype,
                 device=self.dev,
             )
             self.out_rgbd_f16 = torch.empty(
@@ -295,6 +401,7 @@ class SplitSpaceSensor:
             "probes_rgb": self.probes_rgb,
             "probes_rad": self.probes_rad,
             "rgb_texture_owner": self._rgb_texture_owner,
+            "cubemap_owner": self._cubemap_owner,
             "esdf_collider": self.esdf_collider,
             "v_pos": self.v_pos,
             "v_nrm": self.v_nrm,
@@ -480,12 +587,31 @@ class SplitSpaceSensor:
         )
 
         use_3d_dr = self.visual_dr is not None and self.visual_dr.cfg.has_kernel_3d_dr
+        dr = self.visual_dr if use_3d_dr else None
         for s in range(0, n_cams, step):
             e = min(n_cams, s + step)
             chunk_n = e - s
             w_s, w_e = s // k_cams, (e + k_cams - 1) // k_cams
             poses_chunk = poses_buf[w_s:w_e] if has_dyn else poses_buf
-            common = (
+            intr_ptr = (
+                dr.cam_intrinsics[s:e].data_ptr() if (dr is not None and dr.cfg.has_cam_intrinsics_dr) else 0
+            )
+            lmat_ptr = (
+                dr.link_mat_dr[w_s:w_e].data_ptr()
+                if (dr is not None and has_dyn and dr.link_mat_dr is not None)
+                else 0
+            )
+            wlgt_ptr = (
+                dr.world_light_dr[w_s:w_e].data_ptr()
+                if (dr is not None and has_dyn and dr.world_light_dr is not None)
+                else 0
+            )
+            wtbl_ptr = (
+                dr.world_table_dr[w_s:w_e].data_ptr()
+                if (dr is not None and has_dyn and dr.world_table_dr is not None)
+                else 0
+            )
+            err = self._fn_v4(
                 self.v_pos.data_ptr(),
                 self.v_nrm.data_ptr(),
                 self.v_col.data_ptr(),
@@ -495,10 +621,13 @@ class SplitSpaceSensor:
                 self.probes_rgb.data_ptr(),
                 self.probes_rad.data_ptr(),
                 self._rgb_texture,
+                self._cubemap_handle,
                 poses_chunk.data_ptr(),
                 cam_ctg[s:e].data_ptr(),
-            )
-            tail = (
+                intr_ptr,
+                lmat_ptr,
+                wlgt_ptr,
+                wtbl_ptr,
                 self.cam_scratch.data_ptr(),
                 self.pv_scratch.data_ptr(),
                 self.tile_counts.data_ptr(),
@@ -512,31 +641,187 @@ class SplitSpaceSensor:
                 self.num_links,
                 self.W,
                 self.H,
+                self._max_tile_tris,
+                1 if self._tile_idx_u16 else 0,
+                1 if self._has_tabletop else 0,
                 float(self.cfg.fov_deg),
                 float(self.cfg.exposure_scale),
+                float(self.cfg.max_depth_m),
                 int(self.cfg.contact_shadow),
                 int(rgbd),
                 k_cams,
                 stream,
             )
-            if use_3d_dr:
-                dr = self.visual_dr
-                assert dr is not None
-                err = self._fn_dr(
-                    *common,
-                    dr.cam_intrinsics[s:e].data_ptr() if dr.cfg.has_cam_intrinsics_dr else 0,
-                    dr.link_mat_dr[w_s:w_e].data_ptr() if has_dyn and dr.link_mat_dr is not None else 0,
-                    dr.world_light_dr[w_s:w_e].data_ptr() if has_dyn and dr.world_light_dr is not None else 0,
-                    dr.world_table_dr[w_s:w_e].data_ptr() if has_dyn and dr.world_table_dr is not None else 0,
-                    *tail,
-                )
-            else:
-                err = self._fn(*common, *tail)
             if err != 0:
                 raise RuntimeError(f"UniRaster SplitSpace CUDA kernel failed with cudaError_t={err}")
 
         if rgbd and apply_sensor_dr and self.visual_dr is not None and self.visual_dr.cfg.has_sensor_post_dr:
             return self._apply_sensor_post_dr(out_buf, stream)
+        return out_buf
+
+    def bake_fixed_bg_cache(
+        self,
+        cam_body_ids: torch.Tensor,
+        cam_off_pos: torch.Tensor,
+        cam_off_quat: torch.Tensor,
+        cam_far_m: torch.Tensor,
+        num_cameras: int,
+    ) -> torch.Tensor:
+        """Pre-synthesize exact FP16 RGB-D background tiles for fixed cameras once at bind_cameras."""
+        assert (
+            self.v_pos is not None
+            and self.v_nrm is not None
+            and self.v_col is not None
+            and self.v_link is not None
+            and self.tris is not None
+        ), "Static mesh tensors must be initialized before baking fixed background"
+        bg_buf = torch.empty((num_cameras, self.H, self.W, 4), dtype=torch.float16, device=self.dev)
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+        err = self._fn_fused(
+            self.v_pos.data_ptr(),
+            self.v_nrm.data_ptr(),
+            self.v_col.data_ptr(),
+            self.v_link.data_ptr(),
+            self.tris.data_ptr(),
+            self.probes_pos.data_ptr(),
+            self.probes_rgb.data_ptr(),
+            self.probes_rad.data_ptr(),
+            self._rgb_texture,
+            self._cubemap_handle,
+            0,
+            0,
+            0,
+            0,
+            cam_body_ids.data_ptr(),
+            cam_off_pos.data_ptr(),
+            cam_off_quat.data_ptr(),
+            cam_far_m.data_ptr(),
+            self.cam_scratch.data_ptr(),
+            0,
+            self.pv_scratch.data_ptr(),
+            self.tile_counts.data_ptr(),
+            self.tile_lists.data_ptr(),
+            bg_buf.data_ptr(),
+            self.P,
+            self.S,
+            0,
+            1,
+            1,
+            0,
+            num_cameras,
+            0,
+            0,
+            0,
+            self.num_links,
+            self.W,
+            self.H,
+            self._max_tile_tris,
+            1 if self._tile_idx_u16 else 0,
+            0,
+            float(self.cfg.fov_deg),
+            float(self.cfg.exposure_scale),
+            int(self.cfg.contact_shadow),
+            1,
+            stream,
+        )
+        if err != 0:
+            raise RuntimeError(f"UniRaster fixed-bg bake CUDA kernel failed with cudaError_t={err}")
+        return bg_buf
+
+    def render_fused_batch(
+        self,
+        body_pos_w: torch.Tensor,
+        body_quat_w: torch.Tensor,
+        env_origins: torch.Tensor | None,
+        cam_body_ids: torch.Tensor,
+        cam_off_pos: torch.Tensor,
+        cam_off_quat: torch.Tensor,
+        cam_far_m: torch.Tensor,
+        packed_poses_scratch: torch.Tensor,
+        num_envs: int,
+        num_cameras: int,
+        *,
+        fixed_bg_rgbd_f16: torch.Tensor | None = None,
+        all_cameras_fixed: bool = False,
+    ) -> torch.Tensor:
+        """Fused single-stream GPU path: converts RH body poses + OpenGL cameras and renders RGB-D."""
+        assert (
+            self.v_pos is not None
+            and self.v_nrm is not None
+            and self.v_col is not None
+            and self.v_link is not None
+            and self.tris is not None
+        ), "Static mesh tensors must be initialized before rendering"
+        n_cams = num_envs * num_cameras
+        out_buf = self.out_rgbd_f16[:n_cams]
+        pos_ctg = body_pos_w if body_pos_w.is_contiguous() else body_pos_w.contiguous()
+        quat_ctg = body_quat_w if body_quat_w.is_contiguous() else body_quat_w.contiguous()
+        orig_ptr = 0
+        if env_origins is not None:
+            orig_ctg = env_origins if env_origins.is_contiguous() else env_origins.contiguous()
+            orig_ptr = orig_ctg.data_ptr()
+        v_cnt = self.V if self._has_user_dyn else 0
+        t_cnt = self.T if self._has_user_dyn else 0
+        num_bodies = int(pos_ctg.shape[1]) if pos_ctg.ndim >= 2 else 0
+        bg_ptr = fixed_bg_rgbd_f16.data_ptr() if (all_cameras_fixed and fixed_bg_rgbd_f16 is not None) else 0
+        all_fixed_flag = 1 if bg_ptr != 0 else 0
+        stream = torch.cuda.current_stream(self.dev).cuda_stream
+
+        env_step = max(1, self._scratch_cams // max(1, num_cameras))
+        for env_s in range(0, num_envs, env_step):
+            env_e = min(num_envs, env_s + env_step)
+            env_c = env_e - env_s
+            cam_s = env_s * num_cameras
+            cam_e = env_e * num_cameras
+            err = self._fn_fused(
+                self.v_pos.data_ptr(),
+                self.v_nrm.data_ptr(),
+                self.v_col.data_ptr(),
+                self.v_link.data_ptr(),
+                self.tris.data_ptr(),
+                self.probes_pos.data_ptr(),
+                self.probes_rgb.data_ptr(),
+                self.probes_rad.data_ptr(),
+                self._rgb_texture,
+                self._cubemap_handle,
+                bg_ptr,
+                pos_ctg.data_ptr(),
+                quat_ctg.data_ptr(),
+                orig_ptr,
+                cam_body_ids.data_ptr(),
+                cam_off_pos.data_ptr(),
+                cam_off_quat.data_ptr(),
+                cam_far_m.data_ptr(),
+                self.cam_scratch.data_ptr(),
+                packed_poses_scratch.data_ptr(),
+                self.pv_scratch.data_ptr(),
+                self.tile_counts.data_ptr(),
+                self.tile_lists.data_ptr(),
+                out_buf[cam_s:cam_e].data_ptr(),
+                self.P,
+                self.S,
+                env_s,
+                env_c,
+                num_envs,
+                num_bodies,
+                num_cameras,
+                all_fixed_flag,
+                v_cnt,
+                t_cnt,
+                self.num_links,
+                self.W,
+                self.H,
+                self._max_tile_tris,
+                1 if self._tile_idx_u16 else 0,
+                1 if self._has_tabletop else 0,
+                float(self.cfg.fov_deg),
+                float(self.cfg.exposure_scale),
+                int(self.cfg.contact_shadow),
+                1,
+                stream,
+            )
+            if err != 0:
+                raise RuntimeError(f"UniRaster fused SplitSpace CUDA kernel failed with cudaError_t={err}")
         return out_buf
 
     def render_from_isaac_states(
