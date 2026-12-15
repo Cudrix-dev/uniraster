@@ -48,6 +48,9 @@ src/uniraster/_bin/
 .venv/
 outputs/
 
+# UniSim is cloned locally by the developer, not tracked by this repo
+third_party/unisim/
+
 # Testing & tooling
 .pytest_cache/
 .ruff_cache/
