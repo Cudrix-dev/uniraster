@@ -13,7 +13,6 @@ Releases are built from the `src/` layout and published from GitHub Actions with
 Use the same commands as CI and resolve every failure before tagging:
 
 ```bash
-git submodule update --init --recursive
 uv sync --frozen
 uv run --frozen pytest
 uv run --frozen ruff check .

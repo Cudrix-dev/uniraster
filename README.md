@@ -75,7 +75,7 @@ For the OptiX backend, install `uniraster[optix]` on Python 3.12+ with a compati
 ## 🛠️ Development
 
 ```bash
-git clone --recurse-submodules https://github.com/unilabsim/uniraster.git
+git clone https://github.com/unilabsim/uniraster.git
 cd uniraster
 uv sync --frozen
 

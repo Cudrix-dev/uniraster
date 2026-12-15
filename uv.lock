@@ -2119,7 +2119,7 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'media'", specifier = ">=10.0" },
     { name = "scipy", marker = "extra == 'media'", specifier = ">=1.10" },
     { name = "torch", specifier = ">=2.1" },
-    { name = "unisim-core", editable = "third_party/unisim" },
+    { name = "unisim-core", specifier = "~=2.11.0" },
     { name = "warp-optix", marker = "python_full_version >= '3.12' and extra == 'optix'", specifier = "==0.4.0" },
 ]
 provides-extras = ["mujoco", "optix", "media"]
@@ -2137,45 +2137,14 @@ dev = [
 [[package]]
 name = "unisim-core"
 version = "2.11.0"
-source = { editable = "third_party/unisim" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "drake-uni", marker = "extra == 'drake'", specifier = "==0.2.0" },
-    { name = "genesis-world", marker = "extra == 'genesis'", specifier = "==1.3.3" },
-    { name = "imgui-bundle", marker = "extra == 'newton'", specifier = ">=1.92.0" },
-    { name = "mjbatch-uni", marker = "extra == 'mujoco'", specifier = "==0.3.5" },
-    { name = "motrixsim-core", marker = "extra == 'motrix'", specifier = "==1.0.0" },
-    { name = "motrixsim-core", marker = "extra == 'motrix-gpu'", specifier = "==1.0.0" },
-    { name = "motrixsim-gpu", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'motrix-gpu'", specifier = "==1.0.0" },
-    { name = "mujoco", marker = "python_full_version >= '3.12' and python_full_version < '3.14' and extra == 'superdex'", specifier = "~=3.11.0" },
-    { name = "mujoco", marker = "extra == 'mujoco'", specifier = "~=4.1.0" },
-    { name = "mujoco", marker = "extra == 'newton'", specifier = "==3.11.0" },
-    { name = "mujoco", marker = "extra == 'scene-compiler'", specifier = "~=4.1.0" },
-    { name = "mujoco-warp", marker = "extra == 'mjwarp'", specifier = "~=4.1.0" },
-    { name = "mujoco-warp", marker = "extra == 'newton'", specifier = "==3.11.0" },
-    { name = "newton", marker = "extra == 'newton'", specifier = "==1.5.1" },
-    { name = "numpy" },
-    { name = "pyglet", marker = "extra == 'newton'", specifier = ">=2.1.6,<3" },
-    { name = "superdex-physics-uni", marker = "python_full_version >= '3.12' and python_full_version < '3.14' and extra == 'superdex'", specifier = "==1.3.0" },
-    { name = "superdex-robotics-uni", marker = "python_full_version >= '3.12' and python_full_version < '3.14' and extra == 'superdex'", specifier = "==1.3.0" },
-    { name = "viser", marker = "extra == 'newton-viser'", specifier = ">=1.1,<2" },
-    { name = "viser", marker = "extra == 'viz'", specifier = ">=1.1.1,<2" },
-    { name = "warp-lang", marker = "extra == 'mjwarp'", specifier = ">=1.15" },
-    { name = "warp-lang", marker = "extra == 'newton'", specifier = "==1.17.0" },
-]
-provides-extras = ["scene-compiler", "mujoco", "motrix", "motrix-gpu", "drake", "mjwarp", "genesis", "superdex", "newton", "newton-viser", "viz", "isaacgym", "isaacsim"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "mypy" },
-    { name = "pyright", specifier = "==1.1.408" },
-    { name = "pytest" },
-    { name = "ruff" },
+sdist = { url = "https://files.pythonhosted.org/packages/c2/d8/5f414950e9489175f9c84a755ab065cc184c9bac35188a47506c073c1a02/unisim_core-2.11.0.tar.gz", hash = "sha256:f33a8247c30daf96a16d5efb97ce7f571086a7939184b45c7f56361c50a07c57", size = 959582, upload-time = "2026-12-15T04:20:57.418Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d8/0e/5349761b121ce2a38f1fe496a6f0888da2d67b78bda080a84c62a7dc9bea/unisim_core-2.11.0-py3-none-any.whl", hash = "sha256:1282ae9c519eb676cb72fcf1f4af98c19b11eab42ff94b0264bb876de5cae239", size = 1028236, upload-time = "2026-12-15T04:20:55.631Z" },
 ]
 
 [[package]]

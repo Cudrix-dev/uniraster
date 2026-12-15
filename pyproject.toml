@@ -70,9 +70,6 @@ dev = [
 package = true
 default-groups = ["dev"]
 
-[tool.uv.sources]
-unisim-core = { path = "third_party/unisim", editable = true }
-
 [tool.setuptools]
 package-dir = { "" = "src" }
 include-package-data = true

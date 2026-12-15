@@ -78,7 +78,7 @@ OptiX 后端需要在 Python 3.12+ 和兼容的 NVIDIA OptiX 驱动环境下安�
 ## 🛠️ 开发
 
 ```bash
-git clone --recurse-submodules https://github.com/unilabsim/uniraster.git
+git clone https://github.com/unilabsim/uniraster.git
 cd uniraster
 uv sync --frozen
 

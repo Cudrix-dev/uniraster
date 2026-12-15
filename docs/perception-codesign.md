@@ -79,9 +79,8 @@ the same `env_origins` pass on the renderer alone.
   the plugin `available` and publishes the co-design, so `pyproject.toml`
   requires `unisim-core~=2.11.0`.
 - The conformance test and the stack example need the co-design UniSim
-  (`unisim.perception.PerceptionStack`, `unisim.conformance`). In this
-  repository that is the `third_party/unisim` submodule, pinned to the UniSim
-  2.11.0 release commit.
+  (`unisim.perception.PerceptionStack`, `unisim.conformance`), provided by the
+  `unisim-core~=2.11.0` dependency from PyPI.
 - The engine slices of the conformance test need a CUDA device and their
   optional runtimes (`mjbatch` for the MuJoCo backend, `mujoco_warp`); without
   them the module skips.

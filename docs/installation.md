@@ -56,7 +56,7 @@ uniraster smoke-test --num-envs 1024
 ## 3. Development Install from Source
 
 ```bash
-git clone --recurse-submodules https://github.com/unilabsim/uniraster.git
+git clone https://github.com/unilabsim/uniraster.git
 cd uniraster
 uv sync --frozen
 ```
