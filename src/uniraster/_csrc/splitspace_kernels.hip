@@ -2538,11 +2538,18 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
 
                 float3 prgb0;
                 float pt0, perr0;
-                trace_single_probe(
-                    SINGLE ? probes_rgb : s_prgb[0], SINGLE ? probes_rad_cm : s_prad[0],
-                    SINGLE ? make_float3(probes_pos_cm[0], probes_pos_cm[1], probes_pos_cm[2]) : s_ppos[0],
-                    S, eye, d, t_min_seed, prgb0, pt0, perr0
-                );
+                if (SINGLE && eye.x == probes_pos_cm[0] && eye.y == probes_pos_cm[1] && eye.z == probes_pos_cm[2]) {
+                    // At the probe origin the ray already points at the final texel.
+                    sample_probe_rgbd_bilin(probes_rgb, probes_rad_cm, S, d, prgb0, pt0);
+                    pt0 = fmaxf(1.5f, pt0);
+                    perr0 = 0.0f;
+                } else {
+                    trace_single_probe(
+                        SINGLE ? probes_rgb : s_prgb[0], SINGLE ? probes_rad_cm : s_prad[0],
+                        SINGLE ? make_float3(probes_pos_cm[0], probes_pos_cm[1], probes_pos_cm[2]) : s_ppos[0],
+                        S, eye, d, t_min_seed, prgb0, pt0, perr0
+                    );
+                }
 
                 float vis_w0 = (SINGLE ? single_weight : s_pw[0]) / (1.0f + 42.0f * perr0 * perr0);
                 float3 acc_rgb = f3_mul(prgb0, vis_w0);

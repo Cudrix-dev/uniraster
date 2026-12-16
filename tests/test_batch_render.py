@@ -427,8 +427,9 @@ def test_dynamic_sphere_poles_and_shared_edges_are_watertight(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm required")
-def test_mounted_camera_depth_and_dynamic_occlusion() -> None:
-    """A translated mount sees the floor when the box moves behind it."""
+@pytest.mark.parametrize("mount_z", [0.0, 0.1])
+def test_mounted_camera_depth_and_dynamic_occlusion(mount_z: float) -> None:
+    """A coincident or translated mount sees the floor when the box moves behind it."""
     scene = RenderSceneDescription(
         body_names=("mount", "box"),
         geom_types=(GeomType.PLANE, GeomType.BOX),
@@ -443,13 +444,14 @@ def test_mounted_camera_depth_and_dynamic_occlusion() -> None:
     renderer.bind_pose_layout(scene.body_names)
     renderer.bind_cameras((_camera(width=32, height=32, mount_body="mount", far=8.0),))
     pos = torch.zeros((2, 2, 3), device="cuda")
-    pos[:, 0, 2] = 0.1
+    pos[:, 0, 2] = mount_z
     pos[:, 1, 2] = torch.tensor([0.5, -0.5], device="cuda")
     quat = torch.zeros((2, 2, 4), device="cuda")
     quat[..., 0] = 1
     renderer.update_pose_tensor(unisim.PoseTensorView(scene.body_names, pos, quat))
     center = renderer.render_tensor().rgbd[:, 0, 16, 16].float()
-    torch.testing.assert_close(center[:, 3], torch.tensor([1.4, 2.1], device="cuda"), atol=0.03, rtol=0)
+    expected = torch.tensor([1.3, 2.0], device="cuda") + mount_z
+    torch.testing.assert_close(center[:, 3], expected, atol=0.03, rtol=0)
     assert center[0, 0] > center[0, 2]
     assert center[1, 2] > center[1, 0]
     renderer.close()
