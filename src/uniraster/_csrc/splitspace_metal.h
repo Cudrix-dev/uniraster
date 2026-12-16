@@ -24,6 +24,10 @@ UNIRASTER_METAL_API const char* uniraster_metal_device_name(UniRasterMetalRender
 UNIRASTER_METAL_API double uniraster_metal_last_gpu_time_ms(UniRasterMetalRenderer renderer);
 UNIRASTER_METAL_API uint64_t uniraster_metal_recommended_working_set(UniRasterMetalRenderer renderer);
 
+// Rendering is synchronous. Mutable inputs may be updated in place between calls.
+// Page-aligned probe and output pointers must reference allocations padded to a
+// whole page; their CPU storage must outlive the native binding (until rebinding
+// or renderer destruction). Unaligned inputs and outputs use native copy fallbacks.
 UNIRASTER_METAL_API int uniraster_metal_render_lightfield_batch(
     UniRasterMetalRenderer renderer,
     const float* v_pos,

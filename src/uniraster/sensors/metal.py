@@ -48,6 +48,26 @@ def _aligned_array(shape: tuple[int, ...], dtype: Any) -> np.ndarray:
     return np.ndarray(shape, dtype=dtype, buffer=storage, offset=offset)
 
 
+def _aligned_scene_array(value: Any, dtype: Any) -> np.ndarray:
+    """Retain our padded shared arrays; copy other inputs into no-copy-compatible storage."""
+    array = _np_array(value, dtype)
+    page = int(os.sysconf("SC_PAGE_SIZE"))
+    storage = array.base
+    padded_nbytes = (array.nbytes + page - 1) // page * page
+    if (
+        array.ctypes.data % page == 0
+        and isinstance(storage, np.ndarray)
+        and storage.dtype == np.uint8
+        and storage.ndim == 1
+        and storage.ctypes.data <= array.ctypes.data
+        and array.ctypes.data + padded_nbytes <= storage.ctypes.data + storage.nbytes
+    ):
+        return array
+    aligned = _aligned_array(array.shape, dtype)
+    aligned[...] = array
+    return aligned
+
+
 def _apply_metal_sensor_post_dr(sensor: Any, clean: np.ndarray, n_cams: int) -> torch.Tensor:
     """Run native sensor post-DR for either Metal sensor without overriding CUDA-only signatures."""
     assert sensor.visual_dr is not None and sensor.out_obs_rgbd_np is not None
@@ -241,9 +261,9 @@ class MetalSplitSpaceSensor(SplitSpaceSensor):
                 )
                 shared_scene_tensors = {"probes_pos": p_pos_cm, "probes_rgb": p_rgb, "probes_rad": p_rad_cm}
 
-        self.probes_pos = _np_array(shared_scene_tensors["probes_pos"], np.float32)
-        self.probes_rgb = _np_array(shared_scene_tensors["probes_rgb"], np.uint8)
-        self.probes_rad = _np_array(shared_scene_tensors["probes_rad"], np.float32)
+        self.probes_pos = _aligned_scene_array(shared_scene_tensors["probes_pos"], np.float32)
+        self.probes_rgb = _aligned_scene_array(shared_scene_tensors["probes_rgb"], np.uint8)
+        self.probes_rad = _aligned_scene_array(shared_scene_tensors["probes_rad"], np.float32)
         if "esdf_collider" in shared_scene_tensors and shared_scene_tensors["esdf_collider"] is not None:
             self.esdf_collider = shared_scene_tensors["esdf_collider"]
             self.has_esdf = True
@@ -476,8 +496,8 @@ class MetalGBufferSplitSpaceSensor(GBufferSplitSpaceSensor):
         self.v_link = _np_array(md["v_link"], np.int32)
         self.tris = _np_array(md["tris"], np.int32)
         self.bg_indices = np.zeros((self.max_envs,), dtype=np.int32)
-        self.out_rgb_u8_np = np.empty((self.max_envs, self.H, self.W, 3), dtype=np.uint8)
-        self.out_rgbd_np = np.empty((self.max_envs, self.H, self.W, 4), dtype=np.float16)
+        self.out_rgb_u8_np = _aligned_array((self.max_envs, self.H, self.W, 3), np.uint8)
+        self.out_rgbd_np = _aligned_array((self.max_envs, self.H, self.W, 4), np.float16)
         self.out_obs_rgbd_np: np.ndarray | None = None
         self.visual_dr: VisualDRController | None = None
         if visual_dr is not None and visual_dr.enabled:
