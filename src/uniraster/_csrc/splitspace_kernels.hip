@@ -2764,7 +2764,9 @@ static int launch_lightfield_v4_core(
 
     if (fixed_bg_rgbd_f16 != nullptr && num_cameras_fixed > 0 && shadow_mode == 0 && mode == 1) {
         // Ultra-lean L2-cached fixed-camera fast path: fine-grained tile groups eliminate dynamic load imbalance.
-        const int target_blocks = has_dynamic ? 65536 : 32768;
+        // Amortize camera setup across tiles when compositing cached backgrounds.
+        // Small batches still launch one group per tile.
+        const int target_blocks = has_dynamic ? 4096 : 32768;
         int groups_per_camera = min(num_tiles, max(1, (target_blocks + N_cams - 1) / N_cams));
         int tiles_per_group = (num_tiles + groups_per_camera - 1) / groups_per_camera;
         int num_groups = (num_tiles + tiles_per_group - 1) / tiles_per_group;
