@@ -59,6 +59,11 @@ class TestUniRasterCoreCPU(unittest.TestCase):
 
         native_dir = files("uniraster").joinpath("_csrc")
         cu_text = native_dir.joinpath("splitspace_kernels.cu").read_text(encoding="utf-8")
+        hip_text = native_dir.joinpath("splitspace_kernels.hip").read_text(encoding="utf-8")
+        self.assertIn("hip/hip_runtime.h", hip_text)
+        self.assertIn("k_raster_lightfield_tiles_v4", hip_text)
+        self.assertIn("k_bin_triangles", hip_text)
+        self.assertNotIn("splitspace_kernels.cu", hip_text)
         h_text = native_dir.joinpath("splitspace_kernels.h").read_text(encoding="utf-8")
         self.assertIn("uniraster_cuda_render_lightfield_batch", cu_text)
         self.assertIn("uniraster_cuda_render_gbuffer_batch", cu_text)

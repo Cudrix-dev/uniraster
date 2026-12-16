@@ -15,8 +15,12 @@ uniraster smoke-test --num-envs 64
 
 Use the usual `backend="splitspace", device="cuda:0"` with the UniSim factory.
 PyTorch exposes HIP streams and tensors through its CUDA API. UniRaster checks
-`torch.version.hip` before looking for NVIDIA binaries and compiles the shared
-kernels with hipcc for the selected gfx architecture. Put hipcc on PATH or set
+`torch.version.hip` before looking for NVIDIA binaries and compiles
+[`splitspace_kernels.hip`](../src/uniraster/_csrc/splitspace_kernels.hip)
+directly with hipcc for the selected gfx architecture. The HIP and CUDA
+implementations share only the native ABI header, including the existing
+`uniraster_cuda_*` entry point names. HIP builds and cache keys do not use
+the CUDA source. Put hipcc on PATH or set
 ROCM_PATH to the SDK root. The first build is cached under
 `~/.cache/uniraster` or `UNIRASTER_CACHE_DIR`. Use `uniraster compile --force`
 after changing the HIP toolchain.
@@ -38,6 +42,11 @@ with /dev/kfd and /dev/dri. No architecture override was required.
 python scripts/benchmarks/benchmark_splitspace_batch.py --envs 1 64 256 1024 --iters 50
 python scripts/benchmarks/benchmark_throughput.py --resolutions 64 128 --batch-sizes 64 256 1024 --iters 100
 ```
+
+The tables below record the original shared-source baseline. After the HIP
+source split, a repeat at 128×128 with 1,024 environments measured 419,530
+images/s (2.441 ms per batch) for fixed cameras and 96,319 images/s (10.631 ms)
+for mounted cameras using the first script.
 
 The first script alternates two GPU pose tensors for a red box above a blue
 plane. One camera per environment is either fixed or mounted on the box with a

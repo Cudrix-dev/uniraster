@@ -9,7 +9,7 @@ There is no scene graph, no draw call and no graphics API: the whole frame is co
 
 ## The SplitSpace operator
 
-Source: [`src/uniraster/_csrc/splitspace_kernels.cu`](../src/uniraster/_csrc/splitspace_kernels.cu) (ABI in [`src/uniraster/_csrc/splitspace_kernels.h`](../src/uniraster/_csrc/splitspace_kernels.h)). Each step runs four kernel stages, with a fused projection/binning path for triangle-soup meshes:
+Independent [HIP kernels](../src/uniraster/_csrc/splitspace_kernels.hip) and [CUDA kernels](../src/uniraster/_csrc/splitspace_kernels.cu) (ABI in [`src/uniraster/_csrc/splitspace_kernels.h`](../src/uniraster/_csrc/splitspace_kernels.h)). Each step runs four kernel stages, with a fused projection/binning path for triangle-soup meshes:
 
 | Kernel | Grid × block | What it does |
 | :--- | :--- | :--- |
@@ -82,13 +82,13 @@ performance guarantee.
 ```text
 UniRaster/
 ├── src/uniraster/
-│   ├── _csrc/             # packaged CUDA and Metal sources; the only native source copy
+│   ├── _csrc/             # independent CUDA, HIP and Metal sources
 │   ├── sensors/
 │   │   ├── config.py      # camera configuration and shared data
 │   │   ├── geometry.py    # DynamicMeshRegistry
 │   │   ├── transforms.py  # quaternion operations
-│   │   ├── lightfield.py  # standalone CUDA sensor
-│   │   ├── gbuffer.py     # CUDA G-buffer compositor
+│   │   ├── lightfield.py  # standalone CUDA/HIP sensor
+│   │   ├── gbuffer.py     # CUDA/HIP G-buffer compositor
 │   │   └── metal.py       # native Metal implementations
 │   ├── ops/               # native compiler/loader and ESDFCollider
 │   ├── batch_render.py    # backend selection and SplitSpace BatchRenderer lifecycle
@@ -105,4 +105,6 @@ UniRaster/
 └── docs/
 ```
 
-At runtime `uniraster.ops.compiler` looks for a prebuilt library in `uniraster/_bin/` first, then for a cached build in `$UNIRASTER_CACHE_DIR`, and otherwise compiles the packaged `uniraster/_csrc/splitspace_kernels.cu` with `nvcc` for the GPU in use. Editable installs and wheels use the same native source path, so packaging no longer copies sources between directories.
+On ROCm, hipcc compiles the [HIP source](../src/uniraster/_csrc/splitspace_kernels.hip) directly. See [ROCm setup](rocm.md) for toolchain and cache details.
+
+On NVIDIA, `uniraster.ops.compiler` looks for a prebuilt library in `uniraster/_bin/` first, then for a cached build in `$UNIRASTER_CACHE_DIR`, and otherwise compiles the packaged `uniraster/_csrc/splitspace_kernels.cu` with `nvcc` for the GPU in use. Editable installs and wheels use the same native source path, so packaging no longer copies sources between directories.

@@ -82,8 +82,8 @@ def find_hipcc() -> str | None:
 
 
 def _build_hip_lib(arch: str, hip_version: str, force: bool) -> Path:
-    """Compile the shared SplitSpace kernels for a ROCm PyTorch device."""
-    source = get_cuda_source_path()
+    """Compile the HIP SplitSpace kernels for a ROCm PyTorch device."""
+    source = NATIVE_DIR / "splitspace_kernels.hip"
     header = source.with_suffix(".h")
     flags = ["-x", "hip", "-std=c++17", "-O3", "-shared", "-fPIC", f"--offload-arch={arch}"]
     key = hashlib.sha256(source.read_bytes() + header.read_bytes() + repr((flags, hip_version)).encode())
@@ -236,6 +236,7 @@ def get_runtime_diagnostics() -> dict[str, Any]:
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "cuda_source": None,
+        "hip_source": str(NATIVE_DIR / "splitspace_kernels.hip"),
         "hipcc_path": find_hipcc(),
         "nvcc_path": find_nvcc(),
         "torch_available": False,
