@@ -235,6 +235,8 @@ class SplitSpaceSensor:
 
             self.P = int(self.probes_pos.shape[0])
             self.S = int(self.probes_rgb.shape[2])
+            if torch.version.hip and 6 * self.S * self.S > 2**32:
+                raise ValueError("HIP requires at most 2^32 texels per six-face probe")
 
             cm_owner: _CudaProbeCubemaps | None = (
                 shared_scene_tensors.get("cubemap_owner") if shared_scene_tensors is not None else None

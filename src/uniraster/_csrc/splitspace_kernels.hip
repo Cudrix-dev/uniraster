@@ -787,6 +787,8 @@ __device__ __forceinline__ float sample_probe_depth_nn(
     return probes_rad_cm[idx];
 }
 
+// The sensor bounds a single six-face probe to 2^32 texels. Keep the
+// inter-probe and RGB byte offsets wide, but use 32-bit per-probe indices.
 __device__ __forceinline__ float sample_probe_depth_bilin(
     const float* __restrict__ probe_rad_cm, int S, float3 dir
 ) {
@@ -795,7 +797,7 @@ __device__ __forceinline__ float sample_probe_depth_bilin(
     int x0 = int(fx), y0 = int(fy);
     int x1 = min(x0 + 1, S - 1), y1 = min(y0 + 1, S - 1);
     float wx = fx - float(x0), wy = fy - float(y0);
-    size_t base = size_t(face) * S * S;
+    unsigned base = unsigned(face) * S * S;
     float d00 = probe_rad_cm[base + y0 * S + x0];
     float d10 = probe_rad_cm[base + y0 * S + x1];
     float d01 = probe_rad_cm[base + y1 * S + x0];
@@ -824,11 +826,11 @@ __device__ __forceinline__ void sample_probe_rgbd_bilin(
     int x0 = int(fx), y0 = int(fy);
     int x1 = min(x0 + 1, S - 1), y1 = min(y0 + 1, S - 1);
     float wx = fx - float(x0), wy = fy - float(y0);
-    size_t base = size_t(face) * S * S;
-    size_t i00 = base + y0 * S + x0;
-    size_t i10 = base + y0 * S + x1;
-    size_t i01 = base + y1 * S + x0;
-    size_t i11 = base + y1 * S + x1;
+    unsigned base = unsigned(face) * S * S;
+    unsigned i00 = base + y0 * S + x0;
+    unsigned i10 = base + y0 * S + x1;
+    unsigned i01 = base + y1 * S + x0;
+    unsigned i11 = base + y1 * S + x1;
     float d00 = probe_rad_cm[i00];
     float d10 = probe_rad_cm[i10];
     float d01 = probe_rad_cm[i01];
@@ -842,10 +844,10 @@ __device__ __forceinline__ void sample_probe_rgbd_bilin(
     } else {
         out_depth = (1.0f - wx) * (1.0f - wy) * d00 + wx * (1.0f - wy) * d10 + (1.0f - wx) * wy * d01 + wx * wy * d11;
     }
-    const uint8_t* p00 = probe_rgb + i00 * 3;
-    const uint8_t* p10 = probe_rgb + i10 * 3;
-    const uint8_t* p01 = probe_rgb + i01 * 3;
-    const uint8_t* p11 = probe_rgb + i11 * 3;
+    const uint8_t* p00 = probe_rgb + size_t(i00) * 3;
+    const uint8_t* p10 = probe_rgb + size_t(i10) * 3;
+    const uint8_t* p01 = probe_rgb + size_t(i01) * 3;
+    const uint8_t* p11 = probe_rgb + size_t(i11) * 3;
     float w00 = (1.0f - wx) * (1.0f - wy);
     float w10 = wx * (1.0f - wy);
     float w01 = (1.0f - wx) * wy;
