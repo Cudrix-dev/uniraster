@@ -1,6 +1,6 @@
 # Installation Guide
 
-UniRaster is a pure-CUDA embodied visual and physical interaction engine. Unlike traditional graphics simulators (Vulkan, OpenGL/EGL), **UniRaster requires zero graphics drivers, zero X11/Wayland/EGL display servers, and zero hardware RT Cores**. The native sources are packaged in `uniraster/_csrc/` in both source checkouts and wheels.
+UniRaster supports CUDA, ROCm, and Metal. Unlike traditional graphics simulators (Vulkan, OpenGL/EGL), **UniRaster requires zero graphics drivers, zero X11/Wayland/EGL display servers, and zero hardware RT Cores**. The native sources are packaged in `uniraster/_csrc/` in both source checkouts and wheels.
 
 ---
 
@@ -10,10 +10,11 @@ UniRaster is a pure-CUDA embodied visual and physical interaction engine. Unlike
 | :--- | :--- | :--- |
 | **Datacenter GPUs (Non-RTX)** | NVIDIA **A100**, **A800** (`sm_80`), **H100**, **H800**, **H20** (`sm_90`), **L40S** (`sm_89`) | Primary target; zero RT-Core dependency |
 | **Workstation GPUs (RTX)** | NVIDIA **RTX 3090 / A6000** (`sm_86`), **RTX 4090 / 6000 Ada** (`sm_89`), **RTX 5090** (`sm_120`) | Full compatibility on Linux & Windows |
+| **AMD GPUs (ROCm)** | Linux with ROCm PyTorch and `hipcc` | Tested on Radeon 890M (`gfx1150`) with ROCm 7.0 |
 | **Operating System** | Linux (`x86_64` / `aarch64`), Windows 10/11 (`x64`), macOS for Metal |  |
 | **Python** | `3.11` and newer | Matches modern PyTorch and UniLab |
 | **CUDA Toolkit** | Optional at runtime; CUDA `12.1`+ (`nvcc` in `PATH` or `$CUDA_HOME`) only for JIT fallback or custom builds | Precompiled Linux x86_64 wheels statically link the CUDA 12.8 runtime |
-| **PyTorch** | `torch >= 2.1` (CUDA build matching your driver) | Zero-copy tensor pointers passed directly to `SplitSpace` |
+| **PyTorch** | `torch >= 2.1` (CUDA or ROCm build matching your GPU) | Zero-copy tensor pointers passed directly to `SplitSpace` |
 
 ---
 
@@ -41,7 +42,7 @@ It installs `warp-optix==0.4.0` and requires a compatible NVIDIA GPU and OptiX d
 
 For an installation that rejects any source build, use `uv pip install --only-binary :all: "uniraster[optix]"`.
 
-On Linux x86_64 (NVIDIA `sm_80`–`sm_120`, with PTX forward compatibility) and macOS on Apple Silicon, PyPI ships precompiled wheels that work out of the box without `nvcc` or Xcode Command Line Tools. On other platforms, or when `force_recompile=True`, UniRaster compiles an architecture-exact binary (`-O3 --use_fast_math -arch=sm_XX`) from the bundled sources on first GPU launch and caches it in `$UNIRASTER_CACHE_DIR`.
+On Linux x86_64 (NVIDIA `sm_80`–`sm_120`, with PTX forward compatibility) and macOS on Apple Silicon, PyPI ships precompiled wheels that work out of the box without `nvcc` or Xcode Command Line Tools. On other NVIDIA platforms, or when rebuilding for CUDA with `force_recompile=True`, UniRaster compiles an architecture-exact binary (`-O3 --use_fast_math -arch=sm_XX`) from the bundled sources on first GPU launch and caches it in `$UNIRASTER_CACHE_DIR`.
 
 Verify your installation and the precompiled (or JIT-compiled) `SplitSpace` library for your active GPU:
 
@@ -50,6 +51,17 @@ uniraster info
 uniraster compile
 uniraster smoke-test --num-envs 1024
 ```
+
+### AMD ROCm on Linux
+
+Install a ROCm build of PyTorch that supports your GPU and a matching HIP toolchain before installing UniRaster. Check that `torch.version.hip` is set and that a device operation succeeds:
+
+```bash
+python -c 'import torch; print(torch.version.hip, torch.ones(1, device="cuda:0"))'
+hipcc --version
+```
+
+Use `backend="splitspace"` and `device="cuda:0"` as in the [quickstart](quickstart.md). PyTorch exposes HIP devices through `torch.cuda`. UniRaster selects HIP automatically and compiles for the detected `gfx` architecture on first use. Run `uniraster compile --force` after changing toolchains.
 
 ---
 
@@ -95,7 +107,8 @@ When `uniraster/_bin/libuniraster_cuda.so` (Linux) or `uniraster_cuda.dll` (Wind
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `UNIRASTER_CACHE_DIR` | `/tmp/uniraster_cuda_cache` | Directory caching JIT-compiled `libuniraster_cuda_<sm>_<hash>.so/.dll` |
+| `UNIRASTER_CACHE_DIR` | `/tmp/uniraster_cuda_cache` (CUDA), `~/.cache/uniraster` (HIP) | Directory caching JIT-compiled libraries |
+| `ROCM_PATH` / `ROCM_HOME` | `/opt/rocm` | HIP SDK root when `hipcc` is not on `PATH` |
 | `CUDA_HOME` / `CUDA_PATH` | Auto-detected | Path to CUDA Toolkit root containing `bin/nvcc` |
 
 ---

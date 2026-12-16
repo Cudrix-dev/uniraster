@@ -9,7 +9,7 @@ There is no scene graph, no draw call and no graphics API: the whole frame is co
 
 ## The SplitSpace operator
 
-Independent [HIP kernels](../src/uniraster/_csrc/splitspace_kernels.hip) and [CUDA kernels](../src/uniraster/_csrc/splitspace_kernels.cu) (ABI in [`src/uniraster/_csrc/splitspace_kernels.h`](../src/uniraster/_csrc/splitspace_kernels.h)). Each step runs four kernel stages, with a fused projection/binning path for triangle-soup meshes:
+Source: [`src/uniraster/_csrc/splitspace_kernels.cu`](../src/uniraster/_csrc/splitspace_kernels.cu) (ABI in [`src/uniraster/_csrc/splitspace_kernels.h`](../src/uniraster/_csrc/splitspace_kernels.h)). Each step runs four kernel stages, with a fused projection/binning path for triangle-soup meshes:
 
 | Kernel | Grid × block | What it does |
 | :--- | :--- | :--- |
@@ -20,6 +20,8 @@ Independent [HIP kernels](../src/uniraster/_csrc/splitspace_kernels.hip) and [CU
 | `k_raster_lightfield_tiles` | `(num_tile_groups, N_cams) × (16, 16)` | Picks the three best visible probes once per camera tile group, intersects the view rays with their depth in up to five fixed-point steps with exact stationary-point early exit, and z-buffers dynamic triangles (`SharedTri[32]` only in the dynamic specialization). Tile grouping adapts to camera count and resolution to preserve occupancy. |
 
 `k_raster_tiles` is the G-buffer variant of the last kernel, used by `GBufferSplitSpaceSensor`. Light-field RGB sampling uses a shared CUDA RGBA8 texture with hardware bilinear filtering when the capsule layout is supported; depth remains manually filtered with the discontinuity gate, and unsupported layouts use the original global-memory RGB sampler.
+
+The [HIP kernels](../src/uniraster/_csrc/splitspace_kernels.hip) and [HIP header](../src/uniraster/_csrc/splitspace_hip.h) implement the same sensor interface independently. HIP pads probe colors to RGBA8 on upload, filters them in software, and stages up to 128 triangles per tile batch. A single probe at the camera origin allows direct sampling.
 
 The Metal sources in [`splitspace_kernels.metal`](../src/uniraster/_csrc/splitspace_kernels.metal) provide the same `V >= 2T` fusion through `uniraster_project_shade_and_bin_triangles`, for both light-field and G-buffer rendering. The host dispatch in [`splitspace_metal.mm`](../src/uniraster/_csrc/splitspace_metal.mm) retains the separate projection and binning pipelines for shared-vertex meshes.
 
@@ -47,7 +49,7 @@ scene and the body poses and the plugin never reads a native model;
 plane, the same view a ray caster reads, and `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION`
 is the contract version this package declares to the UniSim plugin factory.
 
-The UniSim SplitSpace adapter supports CUDA and [ROCm](rocm.md) through the PyTorch `cuda` device API, a shared vertical FOV across each bound
+The UniSim adapter supports CUDA and ROCm, a shared vertical FOV across each bound
 camera set, and no transparency or camera filters. Unsupported features fail closed
 through the declared `RendererCapabilities`.
 
@@ -95,7 +97,7 @@ UniRaster/
 │   ├── optix_render.py    # OptiX BatchRenderer lifecycle and device resources
 │   ├── optix_kernels.py   # OptiX/Warp scene updates, intersection, and RGB-D kernels
 │   ├── _scene.py          # cold-path UniSim scene-to-mesh conversion
-│   ├── baker/             # capsule bakers: meshes on any CUDA GPU
+│   ├── baker/             # capsule bakers: meshes on CUDA/HIP GPUs
 │   ├── world/             # SceneCapsule loader and checks, WorldMutator
 │   └── cli.py             # uniraster info | compile | inspect | smoke-test
 ├── scripts/
@@ -105,6 +107,6 @@ UniRaster/
 └── docs/
 ```
 
-On ROCm, hipcc compiles the [HIP source](../src/uniraster/_csrc/splitspace_kernels.hip) directly. See [ROCm setup](rocm.md) for toolchain and cache details.
+On [ROCm](installation.md#amd-rocm-on-linux), `hipcc` compiles the HIP source for the active GPU and caches the library by architecture, source, header, build flags, and PyTorch HIP version.
 
 On NVIDIA, `uniraster.ops.compiler` looks for a prebuilt library in `uniraster/_bin/` first, then for a cached build in `$UNIRASTER_CACHE_DIR`, and otherwise compiles the packaged `uniraster/_csrc/splitspace_kernels.cu` with `nvcc` for the GPU in use. Editable installs and wheels use the same native source path, so packaging no longer copies sources between directories.
