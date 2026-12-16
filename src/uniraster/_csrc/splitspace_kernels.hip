@@ -2154,7 +2154,7 @@ static constexpr int kTriBatch = 128;
 
 struct __align__(16) SharedTriV4 {
     float e0_a, e0_b, cx, mat;
-    float e1_a, e1_b, cy, valid;
+    float e1_a, e1_b, cy, max_inv_z;
     float iz2, diz0, diz1, r2;
     float dr0, dr1, g2, dg0;
     float dg1, b2, db0, db1;
@@ -2203,9 +2203,11 @@ __device__ __forceinline__ void load_shared_tri_v4(
         st.g2 = c.g; st.dg0 = a.g - c.g; st.dg1 = b.g - c.g;
         st.b2 = c.b; st.db0 = a.b - c.b; st.db1 = b.b - c.b;
         st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
-        st.valid = 1.0f;
+        // Interpolated inverse depth cannot exceed the closest vertex except
+        // for the edge tolerance (2e-6 per weight) and FP rounding.
+        st.max_inv_z = 1.0001f * fmaxf(a.inv_z, fmaxf(b.inv_z, c.inv_z));
     } else {
-        st.valid = -1.0f;
+        st.max_inv_z = -1.0f;
     }
 }
 
@@ -2218,7 +2220,7 @@ __device__ __forceinline__ bool raster_test_shared_tri_v4(
     float& out_w1,
     float& out_iz
 ) {
-    if (t.valid < 0.0f) return false;
+    if (t.max_inv_z <= best_inv_z) return false;
     float dx = sample_x - t.cx;
     float dy = sample_y - t.cy;
     float w0 = __fadd_rn(__fmul_rn(t.e0_a, dx), __fmul_rn(t.e0_b, dy));
