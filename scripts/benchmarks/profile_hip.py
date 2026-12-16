@@ -25,21 +25,31 @@ def setup(args):
     reg = ur.DynamicMeshRegistry()
     reg.add_box_link((0.36, 0.36, 0.36), name="cube")
     reg.add_cylinder_link(0.18, 0.48, name="cylinder")
+    if args.dense:
+        for i in range(64):
+            reg.add_cylinder_link(0.085, 0.32, segs=32, name=f"post_{i}")
     cfg = ur.SplitSpaceCameraCfg(capsule_path=args.arena, width=size, height=size)
     sensor = ur.SplitSpaceSensor(cfg, n, device="cuda:0", dynamic_meshes=reg)
     assert sensor.P == 16
+    links = sensor.num_links
+    print(f"geometry: {links} links, {sensor.T} triangles", flush=True)
     with torch.device("cuda"):
-        pos = torch.zeros(n, 2, 3)
+        pos = torch.zeros(n, links, 3)
         pos[:, 0, 0] = torch.linspace(-0.12, 0.12, n)
         pos[:, 1, 0] = 0.45
-        quat = torch.zeros(n, 2, 4)
+        if args.dense:
+            i = torch.arange(64)
+            pos[:, 2:, 0] = (i % 8 - 3.5) * 0.27
+            pos[:, 2:, 1] = (i // 8 - 3.5) * 0.27
+            pos[:, 2:, 2] = 0.12
+        quat = torch.zeros(n, links, 4)
         quat[..., 0] = 1
         mount = torch.tensor([0], dtype=torch.int32)
         fixed = torch.tensor([-1], dtype=torch.int32)
         offset = torch.tensor([[0.0, 0.0, 1.6]])
         rot = torch.tensor([[0.731, 0.682, 0.02, 0.0]] if args.tilt else [[1.0, 0.0, 0.0, 0.0]])
         far = torch.tensor([25.0])
-        packed = torch.empty(n, 2, 7)
+        packed = torch.empty(n, links, 7)
     # Put a nearby probe first, leaving the whole multi-probe set intact.
     for buf in (sensor.probes_pos, sensor.probes_rgb, sensor.probes_rad):
         buf[[0, 5]] = buf[[5, 0]]
@@ -132,6 +142,7 @@ if __name__ == "__main__":
         choices=["fixed", "one", "multi", "static", "zero"],
         default=["fixed", "one", "multi", "static", "zero"],
     )
+    parser.add_argument("--dense", action="store_true")
     parser.add_argument("--tilt", action="store_true")
     parser.add_argument("--libs", nargs="+", type=Path)
     parser.add_argument("--iters", type=int, default=10)

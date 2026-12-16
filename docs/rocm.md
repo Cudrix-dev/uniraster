@@ -1,5 +1,7 @@
 # SplitSpace on Linux AMD GPUs
 
+See the [GPU profile and paired optimization results](rocm-profiling.md) for the latest measurements.
+
 Use a ROCm build of PyTorch with native support for the GPU and a matching HIP SDK.
 Verify that a GPU tensor operation works before building. Device discovery alone
 can succeed even when PyTorch lacks code for the target GPU.
