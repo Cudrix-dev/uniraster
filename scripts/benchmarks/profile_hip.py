@@ -37,7 +37,7 @@ def setup(args):
         mount = torch.tensor([0], dtype=torch.int32)
         fixed = torch.tensor([-1], dtype=torch.int32)
         offset = torch.tensor([[0.0, 0.0, 1.6]])
-        rot = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+        rot = torch.tensor([[0.731, 0.682, 0.02, 0.0]] if args.tilt else [[1.0, 0.0, 0.0, 0.0]])
         far = torch.tensor([25.0])
         packed = torch.empty(n, 2, 7)
     # Put a nearby probe first, leaving the whole multi-probe set intact.
@@ -88,13 +88,22 @@ def measure(render, count):
 def compare(sensor, render, paths, args):
     libs = [ctypes.CDLL(str(p.resolve())) for p in paths]
     funcs = [lib.uniraster_cuda_render_batch_fused for lib in libs]
-    for fn in funcs:
+    original = sensor.probes_rgb
+    rgb = original[..., :3].contiguous()
+    rgba = original if original.shape[-1] == 4 else torch.nn.functional.pad(rgb, (0, 1), value=255)
+    buffers = [rgba if hasattr(lib, "uniraster_hip_probe_channels") else rgb for lib in libs]
+
+    def bind(idx):
+        sensor.probes_rgb = buffers[idx]
+        sensor._fn_fused = funcs[idx]
+
+    for idx, fn in enumerate(funcs):
         fn.argtypes, fn.restype = sensor._fn_fused.argtypes, sensor._fn_fused.restype
-        sensor._fn_fused = fn
+        bind(idx)
         measure(render, 4)
-    sensor._fn_fused = funcs[0]
+    bind(0)
     ref = render().clone()
-    sensor._fn_fused = funcs[1]
+    bind(1)
     result = render()
     diff = (ref - result).abs()
     error = [diff[..., :3].max().item(), diff[..., 3].max().item(), (ref != result).float().mean().item()]
@@ -103,10 +112,11 @@ def compare(sensor, render, paths, args):
     for _ in range(args.rounds):
         times = []
         for idx in (0, 1, 1, 0):
-            sensor._fn_fused = funcs[idx]
+            bind(idx)
             measure(render, 2)
             times.append(round(measure(render, args.iters), 5))
         rounds.append(times)
+    sensor.probes_rgb = original
     ratios = [(a + d) / (b + c) for a, b, c, d in rounds]
     return dict(error=error, ms=rounds, speedup=round(statistics.median(ratios), 4))
 
@@ -122,6 +132,7 @@ if __name__ == "__main__":
         choices=["fixed", "one", "multi", "static", "zero"],
         default=["fixed", "one", "multi", "static", "zero"],
     )
+    parser.add_argument("--tilt", action="store_true")
     parser.add_argument("--libs", nargs="+", type=Path)
     parser.add_argument("--iters", type=int, default=10)
     parser.add_argument("--rounds", type=int, default=3)

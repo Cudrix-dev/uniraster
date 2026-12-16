@@ -235,6 +235,13 @@ class SplitSpaceSensor:
 
             self.P = int(self.probes_pos.shape[0])
             self.S = int(self.probes_rgb.shape[2])
+            # Pad once for aligned uchar4 loads. Export the padded tensor so
+            # additional cameras share its storage. Capsules stay RGB8 on disk.
+            if torch.version.hip:
+                if self.probes_rgb.shape[-1] == 3:
+                    self.probes_rgb = F.pad(self.probes_rgb, (0, 1), value=255)
+                elif self.probes_rgb.shape[-1] != 4:
+                    raise ValueError("HIP probes must contain RGB or padded RGBA texels")
             if torch.version.hip and 6 * self.S * self.S > 2**32:
                 raise ValueError("HIP requires at most 2^32 texels per six-face probe")
 

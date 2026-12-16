@@ -842,19 +842,19 @@ __device__ __forceinline__ void sample_probe_rgbd_bilin(
     } else {
         out_depth = (1.0f - wx) * (1.0f - wy) * d00 + wx * (1.0f - wy) * d10 + (1.0f - wx) * wy * d01 + wx * wy * d11;
     }
-    const uint8_t* p00 = probe_rgb + size_t(i00) * 3;
-    const uint8_t* p10 = probe_rgb + size_t(i10) * 3;
-    const uint8_t* p01 = probe_rgb + size_t(i01) * 3;
-    const uint8_t* p11 = probe_rgb + size_t(i11) * 3;
+    uchar4 p00 = reinterpret_cast<const uchar4*>(probe_rgb)[i00];
+    uchar4 p10 = reinterpret_cast<const uchar4*>(probe_rgb)[i10];
+    uchar4 p01 = reinterpret_cast<const uchar4*>(probe_rgb)[i01];
+    uchar4 p11 = reinterpret_cast<const uchar4*>(probe_rgb)[i11];
     float w00 = (1.0f - wx) * (1.0f - wy);
     float w10 = wx * (1.0f - wy);
     float w01 = (1.0f - wx) * wy;
     float w11 = wx * wy;
     const float inv255 = 1.0f / 255.0f;
     out_rgb = make_float3(
-        (w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0]) * inv255,
-        (w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1]) * inv255,
-        (w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2]) * inv255
+        (w00 * p00.x + w10 * p10.x + w01 * p01.x + w11 * p11.x) * inv255,
+        (w00 * p00.y + w10 * p10.y + w01 * p01.y + w11 * p11.y) * inv255,
+        (w00 * p00.z + w10 * p10.z + w01 * p01.z + w11 * p11.z) * inv255
     );
 }
 
@@ -898,7 +898,7 @@ __device__ __forceinline__ void trace_single_probe(
 template <bool HAS_DYNAMIC>
 __global__ void k_raster_lightfield_tiles(
     const float* __restrict__ probes_pos_cm,       // [P, 3] world cm
-    const uint8_t* __restrict__ probes_rgb,        // [P, 6, S, S, 3] sRGB uint8
+    const uint8_t* __restrict__ probes_rgb,        // [P, 6, S, S, 4] padded sRGB uint8
     const float* __restrict__ probes_rad_cm,       // [P, 6, S, S] radial distance cm
     const UniRasterCam* __restrict__ cams,         // [N_cams]
     const float* __restrict__ poses,               // [N_worlds, L, 7]
@@ -980,7 +980,7 @@ __global__ void k_raster_lightfield_tiles(
             s_pidx[k] = pid;
             s_ppos[k] = make_float3(probes_pos_cm[pid * 3 + 0], probes_pos_cm[pid * 3 + 1], probes_pos_cm[pid * 3 + 2]);
             s_prad[k] = probes_rad_cm + size_t(pid) * 6 * S * S;
-            s_prgb[k] = probes_rgb + size_t(pid) * 6 * S * S * 3;
+            s_prgb[k] = probes_rgb + size_t(pid) * 6 * S * S * 4;
             float dist_cm = sqrtf(best_d2[k]);
             float wk = 1.0f / (6.0f + dist_cm * 0.035f * dist_cm);
             if (best_score[k] >= 1.0e9f && k > 0) wk *= 1e-4f;
@@ -1488,6 +1488,9 @@ __global__ void k_apply_sensor_dr(
     out_u.w = *reinterpret_cast<const unsigned short*>(&hd);
     out_obs_rgbd[(size_t(cam_i) * H + py) * W + px] = out_u;
 }
+
+// Let profiling tools bind the matching probe layout across HIP revisions.
+UNIRASTER_API int uniraster_hip_probe_channels() { return 4; }
 
 UNIRASTER_API int uniraster_cuda_kernel_version() {
     return 0x000100;
@@ -2484,7 +2487,7 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
             s_pidx[k] = pid;
             s_ppos[k] = make_float3(probes_pos_cm[pid * 3 + 0], probes_pos_cm[pid * 3 + 1], probes_pos_cm[pid * 3 + 2]);
             s_prad[k] = probes_rad_cm + size_t(pid) * 6 * S * S;
-            s_prgb[k] = probes_rgb + size_t(pid) * 6 * S * S * 3;
+            s_prgb[k] = probes_rgb + size_t(pid) * 6 * S * S * 4;
             float dist_cm = sqrtf(best_d2[k]);
             float wk = 1.0f / (6.0f + dist_cm * 0.035f * dist_cm);
             if (best_score[k] >= 1.0e9f && k > 0) wk *= 1e-4f;
