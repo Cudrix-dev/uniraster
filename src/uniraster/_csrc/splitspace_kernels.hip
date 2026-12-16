@@ -14,12 +14,9 @@
 //   (plus k_raster_tiles for live G-Buffer SplitSpace background composition)
 //
 
-#define UNIRASTER_EXPORTS 1
-
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
-// Shared C ABI only. The Python bindings pass zero for unused texture handles.
-#include "splitspace_kernels.h"
+#include "splitspace_hip.h"
 #include <stdint.h>
 #include <math.h>
 

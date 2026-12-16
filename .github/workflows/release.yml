@@ -71,6 +71,8 @@ jobs:
               "uniraster/_version.py",
               "uniraster/_csrc/splitspace_kernels.cu",
               "uniraster/_csrc/splitspace_kernels.h",
+              "uniraster/_csrc/splitspace_kernels.hip",
+              "uniraster/_csrc/splitspace_hip.h",
               "uniraster/_csrc/splitspace_kernels.metal",
               "uniraster/_csrc/splitspace_metal.mm",
           ]

@@ -84,7 +84,7 @@ def find_hipcc() -> str | None:
 def _build_hip_lib(arch: str, hip_version: str, force: bool) -> Path:
     """Compile the HIP SplitSpace kernels for a ROCm PyTorch device."""
     source = NATIVE_DIR / "splitspace_kernels.hip"
-    header = source.with_suffix(".h")
+    header = NATIVE_DIR / "splitspace_hip.h"
     flags = ["-x", "hip", "-std=c++17", "-O3", "-shared", "-fPIC", f"--offload-arch={arch}"]
     key = hashlib.sha256(source.read_bytes() + header.read_bytes() + repr((flags, hip_version)).encode())
     cache = Path(os.environ.get("UNIRASTER_CACHE_DIR", Path.home() / ".cache" / "uniraster"))
