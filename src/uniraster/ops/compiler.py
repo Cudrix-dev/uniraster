@@ -1,6 +1,6 @@
 # Copyright 2026 The SpatialRT Team. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Zero-configuration multi-architecture CUDA shared-library loader & automatic nvcc JIT compiler."""
+"""Zero-configuration multi-architecture CUDA and HIP shared-library loader and JIT compiler."""
 
 from __future__ import annotations
 
@@ -76,17 +76,48 @@ def _stage_local_tmp(so_file: Path, tag: str) -> Path:
     return so_file
 
 
+def find_hipcc() -> str | None:
+    root = os.environ.get("ROCM_PATH") or os.environ.get("ROCM_HOME") or "/opt/rocm"
+    return shutil.which("hipcc") or shutil.which(str(Path(root) / "bin" / "hipcc"))
+
+
+def _build_hip_lib(arch: str, hip_version: str, force: bool) -> Path:
+    """Compile the shared SplitSpace kernels for a ROCm PyTorch device."""
+    source = get_cuda_source_path()
+    header = source.with_suffix(".h")
+    flags = ["-x", "hip", "-std=c++17", "-O3", "-shared", "-fPIC", f"--offload-arch={arch}"]
+    key = hashlib.sha256(source.read_bytes() + header.read_bytes() + repr((flags, hip_version)).encode())
+    cache = Path(os.environ.get("UNIRASTER_CACHE_DIR", Path.home() / ".cache" / "uniraster"))
+    cache.mkdir(parents=True, exist_ok=True)
+    lib = cache / f"libuniraster_hip_{arch}_{key.hexdigest()[:16]}.so"
+    if force or not lib.exists():
+        compiler = find_hipcc()
+        if not compiler:
+            raise RuntimeError("ROCm SplitSpace requires hipcc on PATH or under ROCM_PATH/bin")
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            output = Path(tmp) / lib.name
+            subprocess.run([compiler, *flags, str(source), "-o", str(output)], check=True)
+            output.replace(lib)
+    return lib
+
+
 def ensure_uniraster_cuda_lib(device: str | Any = "cuda:0", force_recompile: bool = False) -> Path:
-    """Returns path to compiled `libuniraster_cuda` matching the active NVIDIA GPU (`sm_80`..`sm_90+`)."""
+    """Select HIP or CUDA using the PyTorch build. Both use torch.cuda and the same C ABI."""
     import torch
 
     if not torch.cuda.is_available():
         raise RuntimeError(
-            "CUDA is not available in PyTorch. UniRaster SplitSpace kernels require an NVIDIA CUDA GPU "
+            "No GPU available. Install PyTorch with ROCm for AMD or CUDA for NVIDIA "
             "(Ampere sm_80+, Ada sm_89, Hopper sm_90, or newer)."
         )
 
     dev = torch.device(device)
+    if torch.version.hip:
+        props = torch.cuda.get_device_properties(dev)
+        arch = str(getattr(props, "gcnArchName", "")).split(":")[0]
+        if not arch.startswith("gfx"):
+            raise RuntimeError(f"Cannot determine ROCm GPU architecture for {dev}")
+        return _build_hip_lib(arch, torch.version.hip, force_recompile)
     major, minor = torch.cuda.get_device_capability(dev)
     arch = f"sm_{major}{minor}"
     arch_compact = f"sm{major}{minor}"
@@ -205,6 +236,7 @@ def get_runtime_diagnostics() -> dict[str, Any]:
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "cuda_source": None,
+        "hipcc_path": find_hipcc(),
         "nvcc_path": find_nvcc(),
         "torch_available": False,
         "cuda_available": False,
@@ -226,6 +258,7 @@ def get_runtime_diagnostics() -> dict[str, Any]:
 
         info["torch_available"] = True
         info["torch_version"] = torch.__version__
+        info["torch_hip_version"] = torch.version.hip
         info["torch_cuda_version"] = torch.version.cuda
         info["cuda_available"] = bool(torch.cuda.is_available())
         if info["cuda_available"]:
@@ -236,7 +269,11 @@ def get_runtime_diagnostics() -> dict[str, Any]:
                     {
                         "index": idx,
                         "name": props.name,
-                        "sm": f"sm_{cap[0]}{cap[1]}",
+                        **(
+                            {"gfx": getattr(props, "gcnArchName", None)}
+                            if torch.version.hip
+                            else {"sm": f"sm_{cap[0]}{cap[1]}"}
+                        ),
                         "vram_gib": round(props.total_memory / (1024**3), 2),
                     }
                 )

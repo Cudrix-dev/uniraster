@@ -1,6 +1,6 @@
 # UniRaster
 
-**SplitSpace batch camera renderer for [UniSim](https://github.com/unilabsim/unisim) — CUDA & Metal, without a graphics pipeline.**
+**SplitSpace batch camera renderer for [UniSim](https://github.com/unilabsim/unisim) — CUDA, ROCm & Metal, without a graphics pipeline.**
 
 [PyPI](https://pypi.org/project/uniraster/) · [Documentation](docs/README.md) · [Quickstart](docs/quickstart.md) · [Installation](docs/installation.md) · [简体中文](README_zh.md)
 
@@ -11,7 +11,7 @@
 
 ## 💡 Overview
 
-UniRaster implements UniSim's `BatchRenderer` contract: from one canonical visual scene and batched body poses, it produces multi-environment, multi-camera FP16 RGB-D tensors entirely on GPU. Static geometry is baked once into a shared Scene Capsule, and dynamic robots, objects, and agents are composited on top with pure CUDA or Metal kernels — no Vulkan, OpenGL, EGL, or hardware RT cores.
+UniRaster implements UniSim's `BatchRenderer` contract: from one canonical visual scene and batched body poses, it produces multi-environment, multi-camera FP16 RGB-D tensors entirely on GPU. Static geometry is baked once into a shared Scene Capsule, and dynamic robots, objects, and agents are composited on top with CUDA, HIP or Metal kernels — no Vulkan, OpenGL, EGL, or hardware RT cores.
 
 ## ✨ Highlights
 
@@ -24,6 +24,8 @@ UniRaster implements UniSim's `BatchRenderer` contract: from one canonical visua
 - **Optional OptiX backend** — ray-traced RGB-D through `warp-optix` on Python 3.12+, using the same backend-neutral scene, pose, camera, and output contract as SplitSpace.
 
 ## 📦 Installation
+
+For AMD GPUs on Linux, see [ROCm setup and Radeon 890M benchmarks](docs/rocm.md).
 
 ```bash
 uv pip install uniraster

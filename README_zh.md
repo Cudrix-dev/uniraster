@@ -1,6 +1,8 @@
 # UniRaster
 
-**面向 [UniSim](https://github.com/unilabsim/unisim) 的 SplitSpace 批量相机渲染插件 —— 支持 CUDA 与 Metal，无需图形管线。**
+Linux 下的 AMD 显卡请参考 [ROCm 安装说明与 Radeon 890M 性能测试](docs/rocm.md)。
+
+**面向 [UniSim](https://github.com/unilabsim/unisim) 的 SplitSpace 批量相机渲染插件 —— 支持 CUDA、ROCm 与 Metal，无需图形管线。**
 
 [PyPI](https://pypi.org/project/uniraster/) · [文档](docs/README.md) · [快速上手](docs/quickstart.md) · [安装指南](docs/installation.md) · [English](README.md)
 
@@ -11,7 +13,7 @@
 
 ## 💡 概述
 
-UniRaster 实现了 UniSim 的 `BatchRenderer` 契约：从单一标准视觉场景和批量刚体位姿出发，全程在 GPU 上输出多环境、多相机的 FP16 RGB-D 张量。静态几何一次烘焙成共享的场景胶囊（Scene Capsule），动态机器人、物体与智能体由纯 CUDA 或 Metal kernel 合成——无需 Vulkan、OpenGL、EGL 或硬件 RT Core。
+UniRaster 实现了 UniSim 的 `BatchRenderer` 契约：从单一标准视觉场景和批量刚体位姿出发，全程在 GPU 上输出多环境、多相机的 FP16 RGB-D 张量。静态几何一次烘焙成共享的场景胶囊（Scene Capsule），动态机器人、物体与智能体由CUDA、HIP 或 Metal kernel 合成——无需 Vulkan、OpenGL、EGL 或硬件 RT Core。
 
 ## ✨ 亮点
 

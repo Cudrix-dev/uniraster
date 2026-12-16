@@ -123,27 +123,30 @@ class SplitSpaceSensor:
             [ctypes.c_void_p] * 6 + [ctypes.c_int] * 7 + [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p]
         )
         self._fn_sensor_dr.restype = ctypes.c_int
-        self.lib.uniraster_cuda_create_rgb_texture.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_uint64),
-        ]
-        self.lib.uniraster_cuda_create_rgb_texture.restype = ctypes.c_int
-        self.lib.uniraster_cuda_destroy_rgb_texture.argtypes = [ctypes.c_uint64]
-        self.lib.uniraster_cuda_destroy_rgb_texture.restype = ctypes.c_int
+        # HIP samples RGB and depth directly from the shared probe tensors.
+        use_cuda_textures = not torch.version.hip
+        if use_cuda_textures:
+            self.lib.uniraster_cuda_create_rgb_texture.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_uint64),
+            ]
+            self.lib.uniraster_cuda_create_rgb_texture.restype = ctypes.c_int
+            self.lib.uniraster_cuda_destroy_rgb_texture.argtypes = [ctypes.c_uint64]
+            self.lib.uniraster_cuda_destroy_rgb_texture.restype = ctypes.c_int
 
-        self.lib.uniraster_cuda_create_probe_cubemaps.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.POINTER(ctypes.c_void_p),
-        ]
-        self.lib.uniraster_cuda_create_probe_cubemaps.restype = ctypes.c_int
-        self.lib.uniraster_cuda_destroy_probe_cubemaps.argtypes = [ctypes.c_void_p]
-        self.lib.uniraster_cuda_destroy_probe_cubemaps.restype = ctypes.c_int
+            self.lib.uniraster_cuda_create_probe_cubemaps.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            self.lib.uniraster_cuda_create_probe_cubemaps.restype = ctypes.c_int
+            self.lib.uniraster_cuda_destroy_probe_cubemaps.argtypes = [ctypes.c_void_p]
+            self.lib.uniraster_cuda_destroy_probe_cubemaps.restype = ctypes.c_int
 
         self._fn_v4 = self.lib.uniraster_cuda_render_lightfield_v4_batch
         self._fn_v4.argtypes = (
@@ -236,7 +239,7 @@ class SplitSpaceSensor:
             cm_owner: _CudaProbeCubemaps | None = (
                 shared_scene_tensors.get("cubemap_owner") if shared_scene_tensors is not None else None
             )
-            if cm_owner is None:
+            if use_cuda_textures and cm_owner is None:
                 cm_ptr = ctypes.c_void_p()
                 cm_err = self.lib.uniraster_cuda_create_probe_cubemaps(
                     self.probes_rgb.data_ptr(),
@@ -253,7 +256,7 @@ class SplitSpaceSensor:
             owner: _CudaRgbTexture | None = (
                 shared_scene_tensors.get("rgb_texture_owner") if shared_scene_tensors is not None else None
             )
-            if owner is None and self._cubemap_handle == 0:
+            if use_cuda_textures and owner is None and self._cubemap_handle == 0:
                 rgba = torch.empty((*self.probes_rgb.shape[:-1], 4), dtype=torch.uint8, device=self.dev)
                 rgba[..., :3] = self.probes_rgb
                 rgba[..., 3] = 255

@@ -5,7 +5,7 @@ UniRaster splits every frame into the part of the world that never moves and the
 1. **The static world** (buildings, rooms, terrain, lighting) is baked once into a **Scene Capsule**: a set of 360-degree RGB-D probes plus an exact 3D-ESDF. One read-only copy sits in GPU memory and every environment on the GPU reads it, so static scene memory stays O(1) in the number of environments. See [Scene Capsules](scene_capsules.md).
 2. **What moves** (robot links, grasped objects, other agents) is posed each step from the simulator's link states, shaded, and depth-tested against the capsule inside the same kernels.
 
-There is no scene graph, no draw call and no graphics API: the whole frame is computed by the CUDA operator **SplitSpace**.
+There is no scene graph, no draw call and no graphics API: the whole frame is computed by the **SplitSpace** operator.
 
 ## The SplitSpace operator
 
@@ -47,7 +47,7 @@ scene and the body poses and the plugin never reads a native model;
 plane, the same view a ray caster reads, and `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION`
 is the contract version this package declares to the UniSim plugin factory.
 
-The UniSim adapter currently supports CUDA, a shared vertical FOV across each bound
+The UniSim SplitSpace adapter supports CUDA and [ROCm](rocm.md) through the PyTorch `cuda` device API, a shared vertical FOV across each bound
 camera set, and no transparency or camera filters. Unsupported features fail closed
 through the declared `RendererCapabilities`.
 

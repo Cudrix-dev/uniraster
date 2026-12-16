@@ -424,3 +424,32 @@ def test_dynamic_sphere_poles_and_shared_edges_are_watertight(
     assert int(sphere_back.sum().item()) == 0, f"leaked back-facing sphere depth: {depth[sphere_back]}"
     assert int(sphere_front.sum().item()) == expected_near_pixels
     assert bool((sphere_front | background).all().item())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA or ROCm required")
+def test_mounted_camera_depth_and_dynamic_occlusion() -> None:
+    """A translated mount sees the floor when the box moves behind it."""
+    scene = RenderSceneDescription(
+        body_names=("mount", "box"),
+        geom_types=(GeomType.PLANE, GeomType.BOX),
+        geom_sizes=np.array([[4.0, 4.0, 0.1], [0.3, 0.3, 0.2]]),
+        geom_local_pos=np.zeros((2, 3)),
+        geom_local_quat=np.tile([1.0, 0.0, 0.0, 0.0], (2, 1)),
+        geom_body_ids=np.array([-1, 1], dtype=np.intp),
+        geom_colors=np.array([[0.1, 0.1, 0.9, 1.0], [0.9, 0.1, 0.1, 1.0]], dtype=np.float32),
+    )
+    renderer = uniraster.create_batch_renderer(num_envs=2, width=32, height=32, face_res=64)
+    renderer.materialize(scene)
+    renderer.bind_pose_layout(scene.body_names)
+    renderer.bind_cameras((_camera(width=32, height=32, mount_body="mount", far=8.0),))
+    pos = torch.zeros((2, 2, 3), device="cuda")
+    pos[:, 0, 2] = 0.1
+    pos[:, 1, 2] = torch.tensor([0.5, -0.5], device="cuda")
+    quat = torch.zeros((2, 2, 4), device="cuda")
+    quat[..., 0] = 1
+    renderer.update_pose_tensor(unisim.PoseTensorView(scene.body_names, pos, quat))
+    center = renderer.render_tensor().rgbd[:, 0, 16, 16].float()
+    torch.testing.assert_close(center[:, 3], torch.tensor([1.4, 2.1], device="cuda"), atol=0.03, rtol=0)
+    assert center[0, 0] > center[0, 2]
+    assert center[1, 2] > center[1, 0]
+    renderer.close()

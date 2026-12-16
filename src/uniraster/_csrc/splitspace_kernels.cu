@@ -17,11 +17,26 @@
 // and workstation GPUs (RTX 3090 sm_86, RTX 4090 sm_89) with ZERO graphics context.
 
 #define UNIRASTER_EXPORTS 1
-#include "splitspace_kernels.h"
 
+#if defined(__HIP__)
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+// Preserve the ctypes ABI and run on the caller's PyTorch HIP stream.
+using cudaStream_t = hipStream_t;
+using cudaTextureObject_t = hipTextureObject_t;
+using cudaArray_t = hipArray_t;
+#define cudaMemsetAsync hipMemsetAsync
+#define cudaGetLastError hipGetLastError
+#define __stcs(ptr, value) (*(ptr) = (value))
+#define __frcp_rn(x) (1.0f / (x))
+#define UR_ALL(predicate) __all(predicate)
+#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <texture_indirect_functions.h>
+#define UR_ALL(predicate) __all_sync(__activemask(), predicate)
+#endif
+#include "splitspace_kernels.h"
 #include <stdint.h>
 #include <math.h>
 
@@ -896,7 +911,7 @@ __device__ __forceinline__ void trace_single_probe(
         float inv_u = rsqrtf(fmaxf(u2, 1e-12f));
         float3 S_pt = f3_add(P_k, f3_mul(f3_mul(u, inv_u), r_s));
         float t_next = fmaxf(1.5f, f3_dot(f3_sub(S_pt, eye), d));
-        if ((it == 1 || it == 3) && __all_sync(__activemask(), t_next == t)) {
+        if ((it == 1 || it == 3) && UR_ALL(t_next == t)) {
             t = t_next;
             break;
         }
@@ -1506,6 +1521,7 @@ __global__ void k_apply_sensor_dr(
     out_obs_rgbd[(size_t(cam_i) * H + py) * W + px] = out_u;
 }
 
+#if !defined(__HIP__)
 UNIRASTER_API int uniraster_cuda_create_rgb_texture(
     const void* rgba,
     int width,
@@ -1542,6 +1558,8 @@ UNIRASTER_API int uniraster_cuda_create_rgb_texture(
 UNIRASTER_API int uniraster_cuda_destroy_rgb_texture(unsigned long long texture) {
     return int(cudaDestroyTextureObject(cudaTextureObject_t(texture)));
 }
+
+#endif
 
 UNIRASTER_API int uniraster_cuda_kernel_version() {
     return 0x000100;
@@ -1581,7 +1599,7 @@ UNIRASTER_API int uniraster_cuda_render_gbuffer_batch(
     int num_tiles = tiles_x * tiles_y;
     int k_cams = (cams_per_world > 1) ? cams_per_world : 1;
 
-    cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream);
+    if (auto status = cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream)) return int(status);
 
     k_build_cameras<<<(N_cams + 127) / 128, 128, 0, stream>>>(
         cam_deg, bg_indices, cam_scratch, N_cams, W, fov_deg, k_cams, H, nullptr
@@ -1663,7 +1681,7 @@ UNIRASTER_API int uniraster_cuda_render_lightfield_batch(
     bool has_dynamic = V > 0 && T > 0;
 
     if (has_dynamic) {
-        cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream);
+        if (auto status = cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream)) return int(status);
     }
 
     k_build_cameras<<<(N_cams + 127) / 128, 128, 0, stream>>>(
@@ -1735,7 +1753,7 @@ UNIRASTER_API int uniraster_cuda_render_gbuffer_dr_batch(
     int tiles_y = (H + UNIRASTER_TILE_SZ - 1) / UNIRASTER_TILE_SZ;
     int num_tiles = tiles_x * tiles_y;
     int k_cams = (cams_per_world > 1) ? cams_per_world : 1;
-    cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream);
+    if (auto status = cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream)) return int(status);
     k_build_cameras<<<(N_cams + 127) / 128, 128, 0, stream>>>(
         cam_deg, bg_indices, cam_scratch, N_cams, W, fov_deg, k_cams, H, nullptr
     );
@@ -1790,7 +1808,7 @@ UNIRASTER_API int uniraster_cuda_render_lightfield_dr_batch(
     int k_cams = (cams_per_world > 1) ? cams_per_world : 1;
     bool has_dynamic = V > 0 && T > 0;
     if (has_dynamic) {
-        cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream);
+        if (auto status = cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream)) return int(status);
     }
     k_build_cameras<<<(N_cams + 127) / 128, 128, 0, stream>>>(
         cam_deg, nullptr, cam_scratch, N_cams, W, fov_deg, k_cams, H, cam_intrinsics_dr
@@ -1890,6 +1908,7 @@ struct UniRasterProbeCubemaps {
     int S;
 };
 
+#if !defined(__HIP__)
 __global__ void k_pack_probe_cubemap_faces(
     const uint8_t* __restrict__ probes_rgb,     // [P, 6, S, S, 3]
     const float* __restrict__ probes_rad_cm,    // [P, 6, S, S]
@@ -2025,6 +2044,8 @@ UNIRASTER_API int uniraster_cuda_destroy_probe_cubemaps(void* handle) {
     (void)cudaGetLastError();
     return int(cudaSuccess);
 }
+
+#endif
 
 __device__ __forceinline__ float4 ur_quat_norm_wxyz(float4 q) {
     float inv = rsqrtf(fmaxf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w, 1e-16f));
@@ -2378,7 +2399,7 @@ __device__ __forceinline__ void trace_single_probe_cubemap(
         float inv_u = rsqrtf(fmaxf(u2, 1e-12f));
         float3 S_pt = f3_add(P_k, f3_mul(f3_mul(u, inv_u), r_s));
         float t_next = fmaxf(1.5f, f3_dot(f3_sub(S_pt, eye), d));
-        if ((it == 1 || it == 3) && __all_sync(__activemask(), fabsf(t_next - t) < 0.1f)) {
+        if ((it == 1 || it == 3) && UR_ALL(fabsf(t_next - t) < 0.1f)) {
             t = t_next;
             break;
         }
@@ -3075,7 +3096,7 @@ static int launch_lightfield_v4_core(
     bool has_dynamic = V > 0 && T > 0;
 
     if (has_dynamic) {
-        cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream);
+        if (auto status = cudaMemsetAsync(tile_counts_scratch, 0, size_t(N_cams) * num_tiles * sizeof(int), stream)) return int(status);
         const int blk_sz = 128;
         if (V >= 2 * T) {
             size_t total_t = size_t(N_cams) * T;
