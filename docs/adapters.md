@@ -1,6 +1,6 @@
 # Simulator Adaptation Guide
 
-UniRaster decouples **contact dynamics** (computed by your preferred physics solver: `Newton / Warp` or `MuJoCo / MJX`) from **photorealistic visual & geometric synthesis** (`SplitSpace` pure-CUDA 4-kernel operator). Any simulator that exposes rigid-body or articulated link poses $\mathbf{T}_t \in \mathbb{R}^{N \times L \times 7}$ can be upgraded to million-FPS photorealistic RGB-D in **2 to 5 lines of Python**.
+UniRaster decouples **contact dynamics** (computed by your preferred physics solver: `Newton / Warp` or `MuJoCo / MJX`) from **photorealistic visual & geometric synthesis** (`SplitSpace` 4-kernel operator). Any simulator that exposes rigid-body or articulated link poses $\mathbf{T}_t \in \mathbb{R}^{N \times L \times 7}$ can be upgraded to million-FPS photorealistic RGB-D in **2 to 5 lines of Python**.
 
 ---
 
@@ -60,7 +60,7 @@ is a demo-only bridge at the sensor level and is not exported by the package.
 It predates the contract path above and reads `mjModel` and `mjData` itself,
 which the contract path never does; prefer the contract path for a UniSim
 backend, and keep the bridge for a bare MuJoCo or MJX loop, or for the Metal
-renderer on macOS, which the CUDA-only contract renderer does not serve. MuJoCo
+renderer on macOS, which the CUDA/ROCm contract renderer does not serve. MuJoCo
 and MJX deliver fast multi-joint contact dynamics, but visual RL in MuJoCo is
 traditionally bottlenecked by single-threaded OpenGL/EGL/OSMesa context
 switching or MJX's simplified ray-caster. `attach_uniraster_to_mujoco` extracts

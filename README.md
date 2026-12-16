@@ -1,6 +1,6 @@
 # UniRaster
 
-**SplitSpace batch camera renderer for [UniSim](https://github.com/unilabsim/unisim) — CUDA & Metal, without a graphics pipeline.**
+**SplitSpace batch camera renderer for [UniSim](https://github.com/unilabsim/unisim) — CUDA, ROCm & Metal, without a graphics pipeline.**
 
 [PyPI](https://pypi.org/project/uniraster/) · [Documentation](docs/README.md) · [Quickstart](docs/quickstart.md) · [Installation](docs/installation.md) · [简体中文](README_zh.md)
 
@@ -11,12 +11,12 @@
 
 ## 💡 Overview
 
-UniRaster implements UniSim's `BatchRenderer` contract: from one canonical visual scene and batched body poses, it produces multi-environment, multi-camera FP16 RGB-D tensors entirely on GPU. Static geometry is baked once into a shared Scene Capsule, and dynamic robots, objects, and agents are composited on top with pure CUDA or Metal kernels — no Vulkan, OpenGL, EGL, or hardware RT cores.
+UniRaster implements UniSim's `BatchRenderer` contract: from one canonical visual scene and batched body poses, it produces multi-environment, multi-camera FP16 RGB-D tensors entirely on GPU. Static geometry is baked once into a shared Scene Capsule, and dynamic robots, objects, and agents are composited on top with CUDA, HIP, or Metal kernels — no Vulkan, OpenGL, EGL, or hardware RT cores.
 
 ## ✨ Highlights
 
 - 🚀 **Easy install** — `pip install uniraster` on Python `3.11+` with prebuilt wheels for Linux CUDA (`sm_80`–`sm_120`) and macOS Metal.
-- 🖥️ **Multi-platform support** — NVIDIA datacenter and RTX GPUs on Linux, Apple Silicon Macs on macOS, and automatic source compilation fallback on other platforms.
+- 🖥️ **Multi-platform support** — NVIDIA and [AMD ROCm](docs/installation.md#amd-rocm-on-linux) GPUs on Linux, Apple Silicon Macs on macOS, and automatic source compilation fallback on other platforms.
 - ⚙️ **Zero graphics pipeline** — runs natively on datacenter GPUs (A100, H100, L40S) and RTX cards without graphics drivers or display servers.
 - 🌍 **One scene, every world** — a single read-only Scene Capsule is shared across all environments.
 - ⚡ **Device-only hot path** — persistent `(num_envs, num_cameras, H, W, 4)` FP16 RGB-D on the caller's stream, with no host readback.
@@ -92,7 +92,7 @@ uv run --frozen pyright
 
 ## 🙏 Acknowledgments & citation
 
-UniRaster's SplitSpace operator and native CUDA/Metal kernels are derived from [SpatialRT](https://github.com/xkqin/SpatialRT) ([spatialrt.com](https://spatialrt.com)), adapted to the UniSim `BatchRenderer` contract. If you use the underlying SplitSpace research, please cite:
+UniRaster's SplitSpace operator and native CUDA/HIP/Metal kernels are derived from [SpatialRT](https://github.com/xkqin/SpatialRT) ([spatialrt.com](https://spatialrt.com)), adapted to the UniSim `BatchRenderer` contract. If you use the underlying SplitSpace research, please cite:
 
 ```bibtex
 @article{qin2026spatialrt,

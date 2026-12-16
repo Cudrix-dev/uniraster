@@ -1,6 +1,6 @@
 # UniRaster
 
-**面向 [UniSim](https://github.com/unilabsim/unisim) 的 SplitSpace 批量相机渲染插件 —— 支持 CUDA 与 Metal，无需图形管线。**
+**面向 [UniSim](https://github.com/unilabsim/unisim) 的 SplitSpace 批量相机渲染插件 —— 支持 CUDA、ROCm 与 Metal，无需图形管线。**
 
 [PyPI](https://pypi.org/project/uniraster/) · [文档](docs/README.md) · [快速上手](docs/quickstart.md) · [安装指南](docs/installation.md) · [English](README.md)
 
@@ -11,12 +11,12 @@
 
 ## 💡 概述
 
-UniRaster 实现了 UniSim 的 `BatchRenderer` 契约：从单一标准视觉场景和批量刚体位姿出发，全程在 GPU 上输出多环境、多相机的 FP16 RGB-D 张量。静态几何一次烘焙成共享的场景胶囊（Scene Capsule），动态机器人、物体与智能体由纯 CUDA 或 Metal kernel 合成——无需 Vulkan、OpenGL、EGL 或硬件 RT Core。
+UniRaster 实现了 UniSim 的 `BatchRenderer` 契约：从单一标准视觉场景和批量刚体位姿出发，全程在 GPU 上输出多环境、多相机的 FP16 RGB-D 张量。静态几何一次烘焙成共享的场景胶囊（Scene Capsule），动态机器人、物体与智能体由 CUDA、HIP 或 Metal kernel 合成——无需 Vulkan、OpenGL、EGL 或硬件 RT Core。
 
 ## ✨ 亮点
 
 - 🚀 **轻松安装** —— Python `3.11+` 下 `pip install uniraster` 即可使用，提供 Linux CUDA（`sm_80`–`sm_120`）与 macOS Metal 预编译包。
-- 🖥️ **多平台支持** —— 覆盖 Linux 下的 NVIDIA 数据中心卡与 RTX 显卡、macOS 下的 Apple Silicon Mac，并为其他平台提供自动源码编译回退。
+- 🖥️ **多平台支持** —— 覆盖 Linux 下的 NVIDIA 与 [AMD ROCm](docs/installation.md#amd-rocm-on-linux) 显卡、macOS 下的 Apple Silicon Mac，并为其他平台提供自动源码编译回退。
 - ⚙️ **零图形管线** —— 原生支持数据中心卡（A100、H100、L40S）与 RTX 显卡，无需图形驱动或显示服务。
 - 🌍 **一个场景，所有世界共用** —— 全部环境共享同一个只读 Scene Capsule。
 - ⚡ **纯设备端热路径** —— 在调用方 stream 上输出持久化 `(num_envs, num_cameras, H, W, 4)` FP16 RGB-D，无主机回读。
@@ -95,7 +95,7 @@ uv run --frozen pyright
 
 ## 🙏 致谢与引用
 
-UniRaster 的 SplitSpace 算子与原生 CUDA/Metal kernel 派生自 [SpatialRT](https://github.com/xkqin/SpatialRT)（[spatialrt.com](https://spatialrt.com)），并适配到 UniSim `BatchRenderer` 契约。若使用底层 SplitSpace 研究工作，请引用：
+UniRaster 的 SplitSpace 算子与原生 CUDA/HIP/Metal kernel 派生自 [SpatialRT](https://github.com/xkqin/SpatialRT)（[spatialrt.com](https://spatialrt.com)），并适配到 UniSim `BatchRenderer` 契约。若使用底层 SplitSpace 研究工作，请引用：
 
 ```bibtex
 @article{qin2026spatialrt,

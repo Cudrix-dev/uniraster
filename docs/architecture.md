@@ -5,7 +5,7 @@ UniRaster splits every frame into the part of the world that never moves and the
 1. **The static world** (buildings, rooms, terrain, lighting) is baked once into a **Scene Capsule**: a set of 360-degree RGB-D probes plus an exact 3D-ESDF. One read-only copy sits in GPU memory and every environment on the GPU reads it, so static scene memory stays O(1) in the number of environments. See [Scene Capsules](scene_capsules.md).
 2. **What moves** (robot links, grasped objects, other agents) is posed each step from the simulator's link states, shaded, and depth-tested against the capsule inside the same kernels.
 
-There is no scene graph, no draw call and no graphics API: the whole frame is computed by the CUDA operator **SplitSpace**.
+There is no scene graph, no draw call and no graphics API: the whole frame is computed by the **SplitSpace** operator.
 
 ## The SplitSpace operator
 
@@ -20,6 +20,8 @@ Source: [`src/uniraster/_csrc/splitspace_kernels.cu`](../src/uniraster/_csrc/spl
 | `k_raster_lightfield_tiles` | `(num_tile_groups, N_cams) × (16, 16)` | Picks the three best visible probes once per camera tile group, intersects the view rays with their depth in up to five fixed-point steps with exact stationary-point early exit, and z-buffers dynamic triangles (`SharedTri[32]` only in the dynamic specialization). Tile grouping adapts to camera count and resolution to preserve occupancy. |
 
 `k_raster_tiles` is the G-buffer variant of the last kernel, used by `GBufferSplitSpaceSensor`. Light-field RGB sampling uses a shared CUDA RGBA8 texture with hardware bilinear filtering when the capsule layout is supported; depth remains manually filtered with the discontinuity gate, and unsupported layouts use the original global-memory RGB sampler.
+
+The [HIP kernels](../src/uniraster/_csrc/splitspace_kernels.hip) and [HIP header](../src/uniraster/_csrc/splitspace_hip.h) implement the same sensor interface independently. HIP pads probe colors to RGBA8 on upload, filters them in software, and stages up to 128 triangles per tile batch. A single probe at the camera origin allows direct sampling.
 
 The Metal sources in [`splitspace_kernels.metal`](../src/uniraster/_csrc/splitspace_kernels.metal) provide the same `V >= 2T` fusion through `uniraster_project_shade_and_bin_triangles`, for both light-field and G-buffer rendering. The host dispatch in [`splitspace_metal.mm`](../src/uniraster/_csrc/splitspace_metal.mm) retains the separate projection and binning pipelines for shared-vertex meshes.
 
@@ -47,7 +49,7 @@ scene and the body poses and the plugin never reads a native model;
 plane, the same view a ray caster reads, and `uniraster.UNISIM_PERCEPTION_CONTRACT_VERSION`
 is the contract version this package declares to the UniSim plugin factory.
 
-The UniSim adapter currently supports CUDA, a shared vertical FOV across each bound
+The UniSim adapter supports CUDA and ROCm, a shared vertical FOV across each bound
 camera set, and no transparency or camera filters. Unsupported features fail closed
 through the declared `RendererCapabilities`.
 
@@ -82,20 +84,20 @@ performance guarantee.
 ```text
 UniRaster/
 ├── src/uniraster/
-│   ├── _csrc/             # packaged CUDA and Metal sources; the only native source copy
+│   ├── _csrc/             # independent CUDA, HIP and Metal sources
 │   ├── sensors/
 │   │   ├── config.py      # camera configuration and shared data
 │   │   ├── geometry.py    # DynamicMeshRegistry
 │   │   ├── transforms.py  # quaternion operations
-│   │   ├── lightfield.py  # standalone CUDA sensor
-│   │   ├── gbuffer.py     # CUDA G-buffer compositor
+│   │   ├── lightfield.py  # standalone CUDA/HIP sensor
+│   │   ├── gbuffer.py     # CUDA/HIP G-buffer compositor
 │   │   └── metal.py       # native Metal implementations
 │   ├── ops/               # native compiler/loader and ESDFCollider
 │   ├── batch_render.py    # backend selection and SplitSpace BatchRenderer lifecycle
 │   ├── optix_render.py    # OptiX BatchRenderer lifecycle and device resources
 │   ├── optix_kernels.py   # OptiX/Warp scene updates, intersection, and RGB-D kernels
 │   ├── _scene.py          # cold-path UniSim scene-to-mesh conversion
-│   ├── baker/             # capsule bakers: meshes on any CUDA GPU
+│   ├── baker/             # capsule bakers: meshes on CUDA/HIP GPUs
 │   ├── world/             # SceneCapsule loader and checks, WorldMutator
 │   └── cli.py             # uniraster info | compile | inspect | smoke-test
 ├── scripts/
@@ -105,4 +107,6 @@ UniRaster/
 └── docs/
 ```
 
-At runtime `uniraster.ops.compiler` looks for a prebuilt library in `uniraster/_bin/` first, then for a cached build in `$UNIRASTER_CACHE_DIR`, and otherwise compiles the packaged `uniraster/_csrc/splitspace_kernels.cu` with `nvcc` for the GPU in use. Editable installs and wheels use the same native source path, so packaging no longer copies sources between directories.
+On [ROCm](installation.md#amd-rocm-on-linux), `hipcc` compiles the HIP source for the active GPU and caches the library by architecture, source, header, build flags, and PyTorch HIP version.
+
+On NVIDIA, `uniraster.ops.compiler` looks for a prebuilt library in `uniraster/_bin/` first, then for a cached build in `$UNIRASTER_CACHE_DIR`, and otherwise compiles the packaged `uniraster/_csrc/splitspace_kernels.cu` with `nvcc` for the GPU in use. Editable installs and wheels use the same native source path, so packaging no longer copies sources between directories.

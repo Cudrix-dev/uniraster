@@ -1,17 +1,17 @@
 # Quickstart
 
-This guide renders your first batch of RGB-D frames with UniRaster. It needs one NVIDIA GPU (`sm_80` or newer), PyTorch with CUDA, and the CUDA toolkit (`nvcc`). No scene files, no display server and no graphics drivers beyond CUDA.
+This guide renders your first batch of RGB-D frames with UniRaster. Use an NVIDIA GPU (`sm_80` or newer) with CUDA PyTorch or an [AMD GPU with ROCm](installation.md#amd-rocm-on-linux). Both use `device="cuda:0"`.
 
 If you have not installed UniRaster yet, see [Installation](installation.md).
 
 ## 1. Check your setup
 
 ```bash
-uniraster info                        # GPUs, SM versions, nvcc path
+uniraster info                        # GPUs, architectures, compiler paths
 uniraster smoke-test --num-envs 1024  # bake a demo capsule, render 1,024 worlds, print FPS
 ```
 
-The first call compiles the SplitSpace kernels for your GPU (a second or two) and caches the binary in `$UNIRASTER_CACHE_DIR`.
+The first call compiles the SplitSpace kernels for your GPU and caches the binary in `$UNIRASTER_CACHE_DIR`.
 
 ## 2. Render from Python
 

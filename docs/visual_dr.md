@@ -1,6 +1,6 @@
 # Visual Domain Randomization (DR)
 
-UniRaster supports episode-constant visual domain randomization on both native backends. The implementation is ported from [SpatialRT's Visual DR](https://github.com/xkqin/SpatialRT) and adapted to UniRaster's CUDA and Metal light-field/G-buffer pipelines. Here **DR means domain randomization**, not deferred rendering.
+UniRaster supports episode-constant visual domain randomization on all native backends. The implementation is ported from [SpatialRT's Visual DR](https://github.com/xkqin/SpatialRT) and adapted to UniRaster's CUDA, HIP, and Metal light-field/G-buffer pipelines. Here **DR means domain randomization**, not deferred rendering.
 
 ## What is randomized
 
@@ -14,7 +14,7 @@ UniRaster supports episode-constant visual domain randomization on both native b
 | Photometric observation | Per camera; noise changes per frame | Exposure, white balance, brightness, contrast, gamma, saturation, hue, blur, vignette, shot/read noise |
 | Depth observation | Per camera; noise changes per frame | Range clipping, distance-dependent noise, edge/patch dropout, quantization |
 
-Randomization is sampled by `VisualDRController` and stored in device-resident vectors. CUDA consumes those vectors directly. Metal uses the same controller on CPU tensors and passes contiguous NumPy views to native shared buffers. Materials, lighting, camera intrinsics, and tabletop materials are evaluated during native rendering; photometric and depth degradation run as a separate native sensor pass.
+Randomization is sampled by `VisualDRController` and stored in device-resident vectors. CUDA and HIP consume those vectors directly. Metal uses the same controller on CPU tensors and passes contiguous NumPy views to native shared buffers. Materials, lighting, camera intrinsics, and tabletop materials are evaluated during native rendering; photometric and depth degradation run as a separate native sensor pass.
 
 ## Quick start
 
@@ -60,7 +60,7 @@ sensor.reset(cam_ids=[1, 5])  # Camera-only reset; world-shared materials stay u
 sensor.reset([], seed=999)  # Strict no-op.
 ```
 
-With `cams_per_world > 1`, material, light, and tabletop parameters are shared by cameras in the same world. Camera mounting, intrinsics, and sensor parameters remain per-camera. A full reset with the same seed reproduces episode parameters and subsequent per-frame sensor noise within a backend. CUDA and Metal use backend-native Torch generators, so cross-backend bit-identical random draws are not promised.
+With `cams_per_world > 1`, material, light, and tabletop parameters are shared by cameras in the same world. Camera mounting, intrinsics, and sensor parameters remain per-camera. A full reset with the same seed reproduces episode parameters and subsequent per-frame sensor noise within a backend. CUDA, HIP, and Metal use backend-native Torch generators, so cross-backend bit-identical random draws are not promised.
 
 ## Light-field Mode B vs. G-buffer Mode A
 
@@ -88,7 +88,7 @@ Other link materials can be tinted or replaced by name/index using `full_color_l
 
 ![Metal and CUDA Visual DR comparison](images/visual-dr/visual_dr_metal_cuda.png)
 
-The compressed comparison above shows actual output from both native backends. [PR #7](https://github.com/unilabsim/uniraster/pull/7) hosts all seven full-resolution matrices as GitHub release assets, including end-to-end DR, every independent DR factor, and depth-sensor noise/dropout from the same deterministic scene. Keeping the detailed matrices as attachments avoids adding them to the source repository and its Git history.
+The compressed comparison above shows actual output from CUDA and Metal. [PR #7](https://github.com/unilabsim/uniraster/pull/7) hosts all seven full-resolution matrices as GitHub release assets, including end-to-end DR, every independent DR factor, and depth-sensor noise/dropout from the same deterministic scene. Keeping the detailed matrices as attachments avoids adding them to the source repository and its Git history.
 
 ## Reproduce the matrices
 

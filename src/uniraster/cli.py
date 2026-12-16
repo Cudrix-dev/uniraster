@@ -35,9 +35,7 @@ def _cmd_compile(args: argparse.Namespace) -> int:
 
         t0 = time.perf_counter()
         so_path = ensure_uniraster_cuda_lib(device=args.device, force_recompile=args.force)
-        print(
-            f"[UniRaster] Compiled & staged SplitSpace CUDA library in {time.perf_counter() - t0:.2f}s -> {so_path}"
-        )
+        print(f"[UniRaster] Loaded SplitSpace GPU library in {time.perf_counter() - t0:.2f}s -> {so_path}")
     return 0
 
 
@@ -121,9 +119,7 @@ def main() -> int:
     p_insp = sub.add_parser("inspect", help="Validate and inspect a UniRaster Scene Capsule (.npz)")
     p_insp.add_argument("capsule", help="Path to .npz scene capsule")
 
-    p_smk = sub.add_parser(
-        "smoke-test", help="Bake a synthetic arena capsule and benchmark pure-CUDA SplitSpace FPS"
-    )
+    p_smk = sub.add_parser("smoke-test", help="Bake a synthetic arena capsule and benchmark SplitSpace FPS")
     p_smk.add_argument("--device", default="cuda:0")
     p_smk.add_argument("--num-envs", type=int, default=1024)
 
