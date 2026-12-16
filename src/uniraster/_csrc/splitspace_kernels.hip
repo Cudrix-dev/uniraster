@@ -757,17 +757,15 @@ __global__ void k_raster_tiles(
 
 __device__ __forceinline__ void dir_to_cubemap_uv(float3 d, int S, int& face, float& fx, float& fy) {
     float ax = fabsf(d.x), ay = fabsf(d.y), az = fabsf(d.z);
+    float inv = 1.0f / fmaxf(fmaxf(ax, ay), fmaxf(az, 1e-6f));
     float rx, ry;
     if (ax >= ay && ax >= az) {
-        float inv = 1.0f / fmaxf(ax, 1e-6f);
         if (d.x >= 0.0f) { face = 0; rx =  d.y * inv; ry = d.z * inv; }
         else             { face = 1; rx = -d.y * inv; ry = d.z * inv; }
     } else if (ay >= ax && ay >= az) {
-        float inv = 1.0f / fmaxf(ay, 1e-6f);
         if (d.y >= 0.0f) { face = 2; rx = -d.x * inv; ry = d.z * inv; }
         else             { face = 3; rx =  d.x * inv; ry = d.z * inv; }
     } else {
-        float inv = 1.0f / fmaxf(az, 1e-6f);
         if (d.z >= 0.0f) { face = 4; rx =  d.y * inv; ry = -d.x * inv; }
         else             { face = 5; rx =  d.y * inv; ry =  d.x * inv; }
     }
