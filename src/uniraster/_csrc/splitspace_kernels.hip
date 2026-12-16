@@ -2149,6 +2149,9 @@ __global__ void k_project_shade_and_bin_triangles_v4(
     }
 }
 
+// Half the 256-thread tile stages triangles, reducing barriers in dense tiles.
+static constexpr int kTriBatch = 128;
+
 struct __align__(16) SharedTriV4 {
     float e0_a, e0_b, cx, mat;
     float e1_a, e1_b, cy, valid;
@@ -2256,7 +2259,7 @@ __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
     int num_groups,
     const float* __restrict__ world_table_dr = nullptr
 ) {
-    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? 32 : 1];
+    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? kTriBatch : 1];
 
     int cam_i = blockIdx.x / num_groups;
     int group_i = blockIdx.x - cam_i * num_groups;
@@ -2294,8 +2297,8 @@ __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
         float sample_x = float(px) + 0.5f;
         float sample_y = float(py) + 0.5f;
 
-        for (int base = 0; base < count; base += 32) {
-            int chunk = min(32, count - base);
+        for (int base = 0; base < count; base += kTriBatch) {
+            int chunk = min(kTriBatch, count - base);
             if (lin_tid < chunk) {
                 int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
                 SharedTriV4 st;
@@ -2415,7 +2418,7 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
     int num_groups,
     const float* __restrict__ world_table_dr = nullptr
 ) {
-    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? 32 : 1];
+    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? kTriBatch : 1];
     __shared__ int s_pidx[3];
     __shared__ float s_pw[3];
     __shared__ float3 s_ppos[3];
@@ -2628,8 +2631,8 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                     float sample_x = float(px) + 0.5f;
                     float sample_y = float(py) + 0.5f;
                     bool dyn_hit = false;
-                    for (int base = 0; base < count; base += 32) {
-                        int chunk = min(32, count - base);
+                    for (int base = 0; base < count; base += kTriBatch) {
+                        int chunk = min(kTriBatch, count - base);
                         if (lin_tid < chunk) {
                             int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
                             SharedTriV4 st;
