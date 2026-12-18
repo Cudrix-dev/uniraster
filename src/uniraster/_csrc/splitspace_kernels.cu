@@ -2480,7 +2480,7 @@ __device__ __forceinline__ bool raster_test_shared_tri_v4(
 // Ultra-lean L2-cached rasterizer for fixed-camera multi-env batches:
 //   - count == 0 tiles execute a pure 64-bit L2->DRAM copy (bit-exact background, zero compute).
 //   - count > 0 tiles rasterize SharedTriV4 dynamic foreground and depth-composite against L2 cache.
-template <bool HAS_DYNAMIC, bool HAS_TABLETOP, typename TileIdxT>
+template <bool HAS_DYNAMIC, bool HAS_TABLETOP, typename TileIdxT, int TRI_BATCH = 32>
 __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
     const uint2* __restrict__ fixed_bg_u2,     // [num_cameras, H, W] packed FP16 RGB-D
     const UniRasterCam* __restrict__ cams,
@@ -2503,7 +2503,7 @@ __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
     int num_groups,
     const float* __restrict__ world_table_dr = nullptr
 ) {
-    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? 32 : 1];
+    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? TRI_BATCH : 1];
 
     int cam_i = blockIdx.x / num_groups;
     int group_i = blockIdx.x - cam_i * num_groups;
@@ -2541,8 +2541,8 @@ __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
         float sample_x = float(px) + 0.5f;
         float sample_y = float(py) + 0.5f;
 
-        for (int base = 0; base < count; base += 32) {
-            int chunk = min(32, count - base);
+        for (int base = 0; base < count; base += TRI_BATCH) {
+            int chunk = min(TRI_BATCH, count - base);
             if (lin_tid < chunk) {
                 int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
                 SharedTriV4 st;
@@ -2633,7 +2633,7 @@ __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
     }
 }
 
-template <bool HAS_DYNAMIC, bool USE_CUBEMAP, bool HAS_TABLETOP, typename TileIdxT>
+template <bool HAS_DYNAMIC, bool USE_CUBEMAP, bool HAS_TABLETOP, typename TileIdxT, int TRI_BATCH = 32>
 __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
     const float* __restrict__ probes_pos_cm,
     const uint8_t* __restrict__ probes_rgb,
@@ -2665,7 +2665,7 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
     int num_groups,
     const float* __restrict__ world_table_dr = nullptr
 ) {
-    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? 32 : 1];
+    __shared__ SharedTriV4 s_tris[HAS_DYNAMIC ? TRI_BATCH : 1];
     __shared__ int s_pidx[3];
     __shared__ float s_pw[3];
     __shared__ float3 s_ppos[3];
@@ -2770,8 +2770,8 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                 if (count > 0) {
                     float sample_x = float(px) + 0.5f;
                     float sample_y = float(py) + 0.5f;
-                    for (int base = 0; base < count; base += 32) {
-                        int chunk = min(32, count - base);
+                    for (int base = 0; base < count; base += TRI_BATCH) {
+                        int chunk = min(TRI_BATCH, count - base);
                         if (lin_tid < chunk) {
                             int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
                             SharedTriV4 st;
@@ -2953,8 +2953,8 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                     float sample_x = float(px) + 0.5f;
                     float sample_y = float(py) + 0.5f;
                     bool dyn_hit = false;
-                    for (int base = 0; base < count; base += 32) {
-                        int chunk = min(32, count - base);
+                    for (int base = 0; base < count; base += TRI_BATCH) {
+                        int chunk = min(TRI_BATCH, count - base);
                         if (lin_tid < chunk) {
                             int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
                             SharedTriV4 st;
@@ -3110,6 +3110,10 @@ static int launch_lightfield_v4_core(
 
     dim3 blk_r(UNIRASTER_TILE_SZ, UNIRASTER_TILE_SZ, 1);
 
+    // Larger batches amortize barriers in dense tiles. Keep the smaller
+    // shared-memory allocation when tile lists are sized for sparse geometry.
+    const bool use_large_tri_batch = max_tile_tris >= 256;
+
     if (fixed_bg_rgbd_f16 != nullptr && num_cameras_fixed > 0 && shadow_mode == 0 && mode == 1) {
         // Ultra-lean L2-cached fixed-camera fast path: fine-grained tile groups eliminate dynamic load imbalance.
         const int target_blocks = has_dynamic ? 65536 : 32768;
@@ -3122,13 +3126,19 @@ static int launch_lightfield_v4_core(
 
         if (has_dynamic) {
             if (has_tabletop) {
-                k_raster_fixed_bg_v4<true, true, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                const auto raster = use_large_tri_batch
+                    ? k_raster_fixed_bg_v4<true, true, TileIdxT, 128>
+                    : k_raster_fixed_bg_v4<true, true, TileIdxT>;
+                raster<<<total_blocks, blk_r, 0, stream>>>(
                     bg_u2, cam_scratch, poses, tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
                     out_u2, N_cams, num_cameras_fixed, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
                     tiles_per_group, num_groups, world_table_dr
                 );
             } else {
-                k_raster_fixed_bg_v4<true, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                const auto raster = use_large_tri_batch
+                    ? k_raster_fixed_bg_v4<true, false, TileIdxT, 128>
+                    : k_raster_fixed_bg_v4<true, false, TileIdxT>;
+                raster<<<total_blocks, blk_r, 0, stream>>>(
                     bg_u2, cam_scratch, poses, tris, pv_scratch, tile_counts_scratch, tile_lists_scratch,
                     out_u2, N_cams, num_cameras_fixed, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
                     tiles_per_group, num_groups, nullptr
@@ -3160,7 +3170,10 @@ static int launch_lightfield_v4_core(
     if (has_dynamic) {
         if (use_cm) {
             if (has_tabletop) {
-                k_raster_lightfield_tiles_v4<true, true, true, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                const auto raster = use_large_tri_batch
+                    ? k_raster_lightfield_tiles_v4<true, true, true, TileIdxT, 128>
+                    : k_raster_lightfield_tiles_v4<true, true, true, TileIdxT>;
+                raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
                     cm_lin, cm_nn, cam_scratch, poses, tris, pv_scratch,
                     tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
@@ -3168,7 +3181,10 @@ static int launch_lightfield_v4_core(
                     shadow_mode, mode, tiles_per_group, num_groups, world_table_dr
                 );
             } else {
-                k_raster_lightfield_tiles_v4<true, true, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                const auto raster = use_large_tri_batch
+                    ? k_raster_lightfield_tiles_v4<true, true, false, TileIdxT, 128>
+                    : k_raster_lightfield_tiles_v4<true, true, false, TileIdxT>;
+                raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
                     cm_lin, cm_nn, cam_scratch, poses, tris, pv_scratch,
                     tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
@@ -3178,7 +3194,10 @@ static int launch_lightfield_v4_core(
             }
         } else {
             if (has_tabletop) {
-                k_raster_lightfield_tiles_v4<true, false, true, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                const auto raster = use_large_tri_batch
+                    ? k_raster_lightfield_tiles_v4<true, false, true, TileIdxT, 128>
+                    : k_raster_lightfield_tiles_v4<true, false, true, TileIdxT>;
+                raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
                     0, 0, cam_scratch, poses, tris, pv_scratch,
                     tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
@@ -3186,7 +3205,10 @@ static int launch_lightfield_v4_core(
                     shadow_mode, mode, tiles_per_group, num_groups, world_table_dr
                 );
             } else {
-                k_raster_lightfield_tiles_v4<true, false, false, TileIdxT><<<total_blocks, blk_r, 0, stream>>>(
+                const auto raster = use_large_tri_batch
+                    ? k_raster_lightfield_tiles_v4<true, false, false, TileIdxT, 128>
+                    : k_raster_lightfield_tiles_v4<true, false, false, TileIdxT>;
+                raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
                     0, 0, cam_scratch, poses, tris, pv_scratch,
                     tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
