@@ -2348,7 +2348,7 @@ __global__ void k_project_shade_and_bin_triangles_v4(
 
 struct __align__(16) SharedTriV4 {
     float e0_a, e0_b, cx, mat;
-    float e1_a, e1_b, cy, valid;
+    float e1_a, e1_b, cy, max_inv_z;
     float iz2, diz0, diz1, r2;
     float dr0, dr1, g2, dg0;
     float dg1, b2, db0, db1;
@@ -2413,6 +2413,7 @@ __device__ __forceinline__ void store_rgbd_f16_vec64(
     __stcs(reinterpret_cast<uint2*>(out_rgbd_f16) + out_px, packed);
 }
 
+template <bool USE_DEPTH_BOUND = false>
 __device__ __forceinline__ void load_shared_tri_v4(
     const UniRasterProjVert* __restrict__ pv,
     const int* __restrict__ tris,
@@ -2440,12 +2441,18 @@ __device__ __forceinline__ void load_shared_tri_v4(
         st.g2 = c.g; st.dg0 = a.g - c.g; st.dg1 = b.g - c.g;
         st.b2 = c.b; st.db0 = a.b - c.b; st.db1 = b.b - c.b;
         st.mat = (a.pad < -1.5f && b.pad < -1.5f && c.pad < -1.5f) ? -2.0f : 0.0f;
-        st.valid = 1.0f;
+        if (USE_DEPTH_BOUND) {
+            // Leave slack for edge tolerance and floating-point rounding.
+            st.max_inv_z = 1.0001f * fmaxf(a.inv_z, fmaxf(b.inv_z, c.inv_z));
+        } else {
+            st.max_inv_z = 1.0f;
+        }
     } else {
-        st.valid = -1.0f;
+        st.max_inv_z = -1.0f;
     }
 }
 
+template <bool USE_DEPTH_BOUND = false>
 __device__ __forceinline__ bool raster_test_shared_tri_v4(
     const SharedTriV4& t,
     float sample_x,
@@ -2455,7 +2462,7 @@ __device__ __forceinline__ bool raster_test_shared_tri_v4(
     float& out_w1,
     float& out_iz
 ) {
-    if (t.valid < 0.0f) return false;
+    if (USE_DEPTH_BOUND ? t.max_inv_z <= best_inv_z : t.max_inv_z < 0.0f) return false;
     float dx = sample_x - t.cx;
     float dy = sample_y - t.cy;
     float w0 = __fadd_rn(__fmul_rn(t.e0_a, dx), __fmul_rn(t.e0_b, dy));
@@ -2951,7 +2958,7 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                         if (lin_tid < chunk) {
                             int tri_id = int(tile_lists[flat_tile * size_t(max_tile_tris) + base + lin_tid]);
                             SharedTriV4 st;
-                            load_shared_tri_v4(pv, tris, tri_id, st);
+                            load_shared_tri_v4<true>(pv, tris, tri_id, st);
                             s_tris[lin_tid] = st;
                         }
                         __syncthreads();
@@ -2960,7 +2967,7 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                             for (int k = 0; k < chunk; ++k) {
                                 const SharedTriV4& t = s_tris[k];
                                 float w0, w1, iz;
-                                if (raster_test_shared_tri_v4(t, sample_x, sample_y, best_inv_z, w0, w1, iz)) {
+                                if (raster_test_shared_tri_v4<true>(t, sample_x, sample_y, best_inv_z, w0, w1, iz)) {
                                     best_inv_z = iz;
                                     best_r = fmaf(w0, t.dr0, fmaf(w1, t.dr1, t.r2));
                                     best_g = fmaf(w0, t.dg0, fmaf(w1, t.dg1, t.g2));
