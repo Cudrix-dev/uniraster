@@ -2459,9 +2459,9 @@ __device__ __forceinline__ bool raster_test_shared_tri_v4(
     float dx = sample_x - t.cx;
     float dy = sample_y - t.cy;
     float w0 = __fadd_rn(__fmul_rn(t.e0_a, dx), __fmul_rn(t.e0_b, dy));
-    if (w0 < -2e-6f) return false;
     float w1 = __fadd_rn(__fmul_rn(t.e1_a, dx), __fmul_rn(t.e1_b, dy));
-    if (w1 < -2e-6f || (w0 + w1) > 1.000002f) return false;
+    // Evaluate all three edges before branching so lanes reject together.
+    if ((w0 < -2e-6f) | (w1 < -2e-6f) | ((w0 + w1) > 1.000002f)) return false;
     float iz = fmaf(w0, t.diz0, fmaf(w1, t.diz1, t.iz2));
     if (!(iz > best_inv_z && iz > 1e-6f)) return false;
     out_w0 = w0;
