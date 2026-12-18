@@ -2633,7 +2633,7 @@ __global__ void __launch_bounds__(256, 4) k_raster_fixed_bg_v4(
     }
 }
 
-template <bool HAS_DYNAMIC, bool USE_CUBEMAP, bool HAS_TABLETOP, typename TileIdxT, int TRI_BATCH = 32>
+template <bool HAS_DYNAMIC, bool USE_CUBEMAP, bool HAS_TABLETOP, typename TileIdxT, bool SINGLE_PROBE = false, int TRI_BATCH = 32>
 __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
     const float* __restrict__ probes_pos_cm,
     const uint8_t* __restrict__ probes_rgb,
@@ -2688,7 +2688,21 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
     float3 up = make_float3(cam.up[0], cam.up[1], cam.up[2]);
     float inv_focal = 1.0f / cam.focal;
 
-    if (lin_tid == 0) {
+    static_assert(!SINGLE_PROBE || !USE_CUBEMAP, "Single-probe specialization requires software sampling");
+    float3 single_probe_pos{};
+    float single_weight = 1.0f;
+    if (SINGLE_PROBE) {
+        // Probe ranking cannot change the selected index when P == 1.
+        single_probe_pos = make_float3(probes_pos_cm[0], probes_pos_cm[1], probes_pos_cm[2]);
+        float dx = eye.x - single_probe_pos.x;
+        float dy = eye.y - single_probe_pos.y;
+        float dz = eye.z - single_probe_pos.z;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        float selected_d2 = (fabsf(dx) > 4500.0f || fabsf(dy) > 4500.0f) ? 1e30f : fminf(d2, 1e30f);
+        float dist_cm = sqrtf(selected_d2);
+        float wk = 1.0f / (6.0f + dist_cm * 0.035f * dist_cm);
+        single_weight = wk * (1.0f / fmaxf(wk, 1e-8f));
+    } else if (lin_tid == 0) {
         int k_use = min(P, 3);
         s_kcount = k_use;
         float best_score[3] = {1e30f, 1e30f, 1e30f};
@@ -2743,12 +2757,12 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
         for (int k = 0; k < k_use; ++k) s_pw[k] *= inv_w;
         s_zero_parallax = (USE_CUBEMAP && best_d2[0] < 0.0625f && shadow_mode == 0) ? 1 : 0;
     }
-    __syncthreads();
+    if (!SINGLE_PROBE) __syncthreads();
 
     int num_tiles = tiles_x * tiles_y;
     int group_end = min((group_i + 1) * tiles_per_group, num_tiles);
     const UniRasterProjVert* pv = HAS_DYNAMIC ? (pv_all + size_t(cam_i) * V) : nullptr;
-    int p0 = s_pidx[0];
+    int p0 = SINGLE_PROBE ? 0 : s_pidx[0];
 
     for (int tile_idx = group_i * tiles_per_group; tile_idx < group_end; ++tile_idx) {
         int tx = tile_idx % tiles_x;
@@ -2844,7 +2858,7 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                     ? (texCubemapLayered<float4>(rgbd_nn_tex, d.y, d.z, d.x, p0).w * 100.0f)
                     : sample_probe_depth_nn(probes_rad_cm, p0, S, d);
                 float d_init1 = d_init0;
-                if (s_kcount > 1) {
+                if (!SINGLE_PROBE && s_kcount > 1) {
                     d_init1 = USE_CUBEMAP
                         ? (texCubemapLayered<float4>(rgbd_nn_tex, d.y, d.z, d.x, s_pidx[1]).w * 100.0f)
                         : sample_probe_depth_nn(probes_rad_cm, s_pidx[1], S, d);
@@ -2855,21 +2869,22 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                 float pt0, perr0;
                 if (USE_CUBEMAP) {
                     trace_single_probe_cubemap(
-                        rgbd_lin_tex, rgbd_nn_tex, p0, s_ppos[0], eye, d, t_min_seed, prgb0, pt0, perr0
+                        rgbd_lin_tex, rgbd_nn_tex, p0, SINGLE_PROBE ? single_probe_pos : s_ppos[0], eye, d, t_min_seed, prgb0, pt0, perr0
                     );
                 } else {
                     trace_single_probe(
-                        s_prgb[0], s_prad[0], rgb_texture, p0, P * 6 * S, s_ppos[0], S, eye, d, t_min_seed, prgb0, pt0, perr0
+                        SINGLE_PROBE ? probes_rgb : s_prgb[0], SINGLE_PROBE ? probes_rad_cm : s_prad[0],
+                        rgb_texture, p0, P * 6 * S, SINGLE_PROBE ? single_probe_pos : s_ppos[0], S, eye, d, t_min_seed, prgb0, pt0, perr0
                     );
                 }
 
-                float vis_w0 = s_pw[0] / (1.0f + 42.0f * perr0 * perr0);
+                float vis_w0 = (SINGLE_PROBE ? single_weight : s_pw[0]) / (1.0f + 42.0f * perr0 * perr0);
                 float3 acc_rgb = f3_mul(prgb0, vis_w0);
                 float acc_w = vis_w0;
                 float best_err = perr0;
                 float best_t_ray = pt0;
 
-                if (s_kcount > 1 && (perr0 >= 0.015f || s_pw[1] >= 0.05f)) {
+                if (!SINGLE_PROBE && s_kcount > 1 && (perr0 >= 0.015f || s_pw[1] >= 0.05f)) {
                     float3 prgb1;
                     float pt1, perr1;
                     if (USE_CUBEMAP) {
@@ -2890,7 +2905,7 @@ __global__ void __launch_bounds__(256, 3) k_raster_lightfield_tiles_v4(
                     }
                 }
 
-                if (s_kcount > 2 && (best_err >= 0.015f || s_pw[2] >= 0.08f)) {
+                if (!SINGLE_PROBE && s_kcount > 2 && (best_err >= 0.015f || s_pw[2] >= 0.08f)) {
                     float d_init2 = USE_CUBEMAP
                         ? (texCubemapLayered<float4>(rgbd_nn_tex, d.y, d.z, d.x, s_pidx[2]).w * 100.0f)
                         : sample_probe_depth_nn(probes_rad_cm, s_pidx[2], S, d);
@@ -3171,7 +3186,7 @@ static int launch_lightfield_v4_core(
         if (use_cm) {
             if (has_tabletop) {
                 const auto raster = use_large_tri_batch
-                    ? k_raster_lightfield_tiles_v4<true, true, true, TileIdxT, 128>
+                    ? k_raster_lightfield_tiles_v4<true, true, true, TileIdxT, false, 128>
                     : k_raster_lightfield_tiles_v4<true, true, true, TileIdxT>;
                 raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
@@ -3182,7 +3197,7 @@ static int launch_lightfield_v4_core(
                 );
             } else {
                 const auto raster = use_large_tri_batch
-                    ? k_raster_lightfield_tiles_v4<true, true, false, TileIdxT, 128>
+                    ? k_raster_lightfield_tiles_v4<true, true, false, TileIdxT, false, 128>
                     : k_raster_lightfield_tiles_v4<true, true, false, TileIdxT>;
                 raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
@@ -3195,7 +3210,7 @@ static int launch_lightfield_v4_core(
         } else {
             if (has_tabletop) {
                 const auto raster = use_large_tri_batch
-                    ? k_raster_lightfield_tiles_v4<true, false, true, TileIdxT, 128>
+                    ? k_raster_lightfield_tiles_v4<true, false, true, TileIdxT, false, 128>
                     : k_raster_lightfield_tiles_v4<true, false, true, TileIdxT>;
                 raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
@@ -3204,9 +3219,20 @@ static int launch_lightfield_v4_core(
                     P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
                     shadow_mode, mode, tiles_per_group, num_groups, world_table_dr
                 );
+            } else if (P == 1) {
+                const auto raster = use_large_tri_batch
+                    ? k_raster_lightfield_tiles_v4<true, false, false, TileIdxT, true, 128>
+                    : k_raster_lightfield_tiles_v4<true, false, false, TileIdxT, true>;
+                raster<<<total_blocks, blk_r, 0, stream>>>(
+                    probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
+                    0, 0, cam_scratch, poses, tris, pv_scratch,
+                    tile_counts_scratch, tile_lists_scratch, out_u8, out_f16,
+                    P, S, N_cams, V, L, W, H, tiles_x, tiles_y, max_tile_tris,
+                    shadow_mode, mode, tiles_per_group, num_groups, nullptr
+                );
             } else {
                 const auto raster = use_large_tri_batch
-                    ? k_raster_lightfield_tiles_v4<true, false, false, TileIdxT, 128>
+                    ? k_raster_lightfield_tiles_v4<true, false, false, TileIdxT, false, 128>
                     : k_raster_lightfield_tiles_v4<true, false, false, TileIdxT>;
                 raster<<<total_blocks, blk_r, 0, stream>>>(
                     probes_pos_cm, probes_rgb, probes_rad_cm, cudaTextureObject_t(rgb_texture),
